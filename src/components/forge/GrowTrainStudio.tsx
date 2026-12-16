@@ -14,6 +14,9 @@ import {
   Layers,
   Loader2,
   Trash2,
+  Copy,
+  Check,
+  Terminal,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -47,9 +50,11 @@ import {
   executeFunctionPreservingGrowth,
   exportDistillationJsonl,
   generateM5GrowthPythonScript,
+  generateM5MlxPlaybook,
+  generateMlxTuneScript,
   LiveWeightGrowthReport,
 } from '@/lib/forge/growth';
-import { formatBytes, formatParams } from '@/lib/forge/memory';
+import { estimateTrainingMemory, formatBytes, formatParams } from '@/lib/forge/memory';
 import { auditArchitecture } from '@/lib/forge/generator';
 
 interface GrowTrainStudioProps {
@@ -92,11 +97,79 @@ export function GrowTrainStudio({
   const [customPrompt, setCustomPrompt] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
+  // Local 32 GB M5 MLX Execution Playbook controls
+  const [mlxFineTuneType, setMlxFineTuneType] = useState<'lora' | 'dora'>('dora');
+  const [mlxQuantBits, setMlxQuantBits] = useState<4 | 8 | 16>(4);
+  const [mlxNumLayers, setMlxNumLayers] = useState<number>(16);
+  const [mlxSeqLen, setMlxSeqLen] = useState<number>(2048);
+  const [mlxChassis, setMlxChassis] = useState<'mbp-pro' | 'mba-air'>('mbp-pro');
+  const [copiedPlaybook, setCopiedPlaybook] = useState(false);
+
   const stages = useMemo(() => buildGrowthSequence(arch), [arch]);
   const m5Presets = useMemo(
     () => Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'M5 Frontier (10–15 GB)'),
     []
   );
+
+  const mlxMemoryEst = useMemo(() => {
+    const method =
+      mlxQuantBits === 16
+        ? 'lora-bf16'
+        : mlxQuantBits === 8
+          ? 'qlora-8bit'
+          : mlxFineTuneType === 'dora'
+            ? 'dora-4bit'
+            : 'qlora-4bit';
+    return estimateTrainingMemory(arch, {
+      method,
+      seqLen: mlxSeqLen,
+      batchSize: 1,
+      loraRank: 16,
+      numTrainLayers: Math.min(mlxNumLayers, arch.numLayers),
+      gradCheckpoint: true,
+    });
+  }, [arch, mlxFineTuneType, mlxQuantBits, mlxNumLayers, mlxSeqLen]);
+
+  const mlxPlaybookText = useMemo(
+    () =>
+      generateM5MlxPlaybook(arch, {
+        fineTuneType: mlxFineTuneType,
+        quantBits: mlxQuantBits,
+        numLayers: Math.min(mlxNumLayers, arch.numLayers),
+        gradAccumSteps: 8,
+        iters: 600,
+        maxSeqLen: mlxSeqLen,
+        chassis: mlxChassis,
+        includeSysctlHint: mlxMemoryEst.requiresSysctl,
+      }),
+    [arch, mlxFineTuneType, mlxQuantBits, mlxNumLayers, mlxSeqLen, mlxChassis, mlxMemoryEst.requiresSysctl]
+  );
+
+  const handleCopyPlaybook = async () => {
+    try {
+      await navigator.clipboard.writeText(mlxPlaybookText);
+      setCopiedPlaybook(true);
+      setTimeout(() => setCopiedPlaybook(false), 1600);
+      toast.success('Copied native M5 MLX playbook commands');
+    } catch {
+      toast.error('Clipboard copy unavailable');
+    }
+  };
+
+  const handleDownloadMlxTune = () => {
+    const script = generateMlxTuneScript(arch, {
+      fineTuneType: mlxFineTuneType,
+      quantBits: mlxQuantBits,
+      numLayers: Math.min(mlxNumLayers, arch.numLayers),
+      gradAccumSteps: 8,
+      iters: 600,
+      maxSeqLen: mlxSeqLen,
+      chassis: mlxChassis,
+      includeSysctlHint: mlxMemoryEst.requiresSysctl,
+    });
+    downloadText(`${arch.name}-mlx-tune-unsloth.py`, script, 'text/x-python');
+    toast.success('Exported portable mlx-tune / Unsloth script');
+  };
 
   const handleProviderChange = (provider: ServerProviderType) => {
     const preset = SERVER_PROVIDER_PRESETS[provider];
@@ -752,6 +825,142 @@ export function GrowTrainStudio({
             </span>
           </div>
         )}
+      </div>
+
+      {/* Section 4b: 32 GB Apple M5 Local MLX Execution Playbook (Metal 4 TensorOps, macOS 26.2+) */}
+      <div className="border border-border rounded-lg bg-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-border bg-secondary/40 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-primary" />
+              32 GB Apple M5 Local MLX Execution Playbook (macOS 26.2+ Metal 4 TensorOps)
+            </h2>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Trains on M5 GPU Neural Accelerators via native MLX (<span className="font-mono">mlx_lm.lora</span> / <span className="font-mono">mlx-tune</span>) with mandatory <span className="font-mono">--grad-checkpoint</span> and <span className="font-mono">--mask-prompt</span>.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={handleCopyPlaybook} className="h-8 text-xs">
+              {copiedPlaybook ? <Check className="w-3.5 h-3.5 mr-1.5" /> : <Copy className="w-3.5 h-3.5 mr-1.5" />}
+              {copiedPlaybook ? 'Copied' : 'Copy Commands'}
+            </Button>
+            <Button variant="outline" size="sm" onClick={handleDownloadMlxTune} className="h-8 text-xs">
+              <FileCode2 className="w-3.5 h-3.5 mr-1.5" />
+              Export mlx-tune (Unsloth-Portable)
+            </Button>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Adapter Type</Label>
+              <Select
+                value={mlxFineTuneType}
+                onValueChange={(v) => setMlxFineTuneType(v as 'lora' | 'dora')}
+              >
+                <SelectTrigger className="h-8 text-xs bg-secondary border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-popover border-border">
+                  <SelectItem value="dora" className="text-xs">DoRA (Best Quality)</SelectItem>
+                  <SelectItem value="lora" className="text-xs">LoRA (Standard)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Base Precision</Label>
+              <Select
+                value={String(mlxQuantBits)}
+                onValueChange={(v) => setMlxQuantBits(Number(v) as 4 | 8 | 16)}
+              >
+                <SelectTrigger className="h-8 text-xs bg-secondary border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-popover border-border">
+                  <SelectItem value="4" className="text-xs">4-bit QLoRA (group=64)</SelectItem>
+                  <SelectItem value="8" className="text-xs">8-bit QLoRA</SelectItem>
+                  <SelectItem value="16" className="text-xs">BF16 LoRA (≤7B)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Adapted Layers</Label>
+              <Select
+                value={String(mlxNumLayers)}
+                onValueChange={(v) => setMlxNumLayers(Number(v))}
+              >
+                <SelectTrigger className="h-8 text-xs font-mono bg-secondary border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-popover border-border">
+                  <SelectItem value="4" className="text-xs font-mono">4 layers (Low RAM)</SelectItem>
+                  <SelectItem value="8" className="text-xs font-mono">8 layers (Safe)</SelectItem>
+                  <SelectItem value="16" className="text-xs font-mono">16 layers (Default)</SelectItem>
+                  <SelectItem value={String(arch.numLayers)} className="text-xs font-mono">
+                    All {arch.numLayers} layers
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Max Seq Len</Label>
+              <Select
+                value={String(mlxSeqLen)}
+                onValueChange={(v) => setMlxSeqLen(Number(v))}
+              >
+                <SelectTrigger className="h-8 text-xs font-mono bg-secondary border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-popover border-border">
+                  <SelectItem value="2048" className="text-xs font-mono">2,048 tokens</SelectItem>
+                  <SelectItem value="4096" className="text-xs font-mono">4,096 tokens</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">Chassis Thermal</Label>
+              <Select
+                value={mlxChassis}
+                onValueChange={(v) => setMlxChassis(v as 'mbp-pro' | 'mba-air')}
+              >
+                <SelectTrigger className="h-8 text-xs bg-secondary border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-popover border-border">
+                  <SelectItem value="mbp-pro" className="text-xs">M5 MacBook Pro (Fan)</SelectItem>
+                  <SelectItem value="mba-air" className="text-xs">M5 MacBook Air (Fanless)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-muted-foreground">
+              Modeled 32 GB M5 Peak (with <span className="font-mono">--grad-checkpoint</span>):{' '}
+              <strong
+                className={`tabular-num ${
+                  mlxMemoryEst.fit32GB === 'fits-default'
+                    ? 'text-emerald-400'
+                    : mlxMemoryEst.fit32GB === 'needs-sysctl'
+                      ? 'text-amber-400'
+                      : 'text-red-400'
+                }`}
+              >
+                {mlxMemoryEst.totalPeakGB.toFixed(2)} GB
+              </strong>{' '}
+              — {mlxMemoryEst.verdictText}
+            </span>
+          </div>
+
+          <pre className="bg-background/80 border border-border rounded-md p-4 text-[11px] font-mono text-foreground/90 overflow-x-auto leading-relaxed max-h-72 overflow-y-auto custom-scrollbar">
+            {mlxPlaybookText}
+          </pre>
+        </div>
       </div>
 
       {/* Section 5: Harvested Teacher Distillation Corpus */}
