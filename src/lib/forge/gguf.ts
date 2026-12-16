@@ -186,7 +186,7 @@ export function exportGGUF(architecture: ModelArchitecture, tensors: TensorInfo[
       value: architecture.qLoraRank || 96,
     };
   }
-  if (architecture.architecture === 'mamba') {
+  if (architecture.architecture === 'mamba' || architecture.architecture === 'hybrid-deltanet') {
     metadata[`${archPrefix}.ssm.state_size`] = {
       type: GGUFValueType.UINT32,
       value: architecture.ssmStateSize || 16,
@@ -194,6 +194,24 @@ export function exportGGUF(architecture: ModelArchitecture, tensors: TensorInfo[
     metadata[`${archPrefix}.ssm.conv_kernel`] = {
       type: GGUFValueType.UINT32,
       value: architecture.convKernelSize || 4,
+    };
+  }
+  if (architecture.architecture === 'hybrid-deltanet') {
+    metadata[`${archPrefix}.hybrid_deltanet_ratio`] = {
+      type: GGUFValueType.UINT32,
+      value: architecture.hybridRatio ?? 3,
+    };
+  }
+  if (architecture.mtpHeads && architecture.mtpHeads > 0) {
+    metadata[`${archPrefix}.mtp_heads`] = {
+      type: GGUFValueType.UINT32,
+      value: architecture.mtpHeads,
+    };
+  }
+  if (architecture.depthLoops && architecture.depthLoops > 1) {
+    metadata[`${archPrefix}.recursive_depth_loops`] = {
+      type: GGUFValueType.UINT32,
+      value: architecture.depthLoops,
     };
   }
 

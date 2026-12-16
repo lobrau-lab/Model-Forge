@@ -191,6 +191,42 @@ export function generateHuggingFaceConfig(arch: ModelArchitecture): string {
         ? 'bfloat16'
         : 'float32';
 
+  if (arch.architecture === 'hybrid-deltanet') {
+    return JSON.stringify(
+      {
+        architectures: ['HydraDeltaNetForCausalLM'],
+        model_type: 'hybrid_deltanet',
+        hidden_size: arch.hiddenSize,
+        num_hidden_layers: arch.numLayers,
+        num_attention_heads: arch.numHeads,
+        num_key_value_heads: kvHeads,
+        head_dim: headDim,
+        intermediate_size: arch.intermediateSize,
+        hybrid_deltanet_ratio: arch.hybridRatio ?? 3,
+        conv_kernel: arch.convKernelSize || 4,
+        qk_norm: arch.useQKNorm ?? true,
+        num_nextn_predict_layers: arch.mtpHeads || 0,
+        recursive_depth_loops: arch.depthLoops || 1,
+        ...(arch.numExperts && arch.numExperts > 1
+          ? {
+              num_experts: arch.numExperts,
+              num_experts_per_tok: arch.expertsPerToken || 4,
+              num_shared_experts: arch.numSharedExperts || 0,
+            }
+          : {}),
+        max_position_embeddings: arch.maxPositionEmbeddings,
+        vocab_size: arch.vocabSize,
+        rope_theta: arch.ropeTheta ?? 1000000,
+        rms_norm_eps: arch.rmsNormEps ?? 1e-6,
+        hidden_act: arch.activation || 'silu',
+        tie_word_embeddings: Boolean(arch.tieWordEmbeddings),
+        torch_dtype: torchDtype,
+      },
+      null,
+      2
+    );
+  }
+
   if (arch.architecture === 'qwen2') {
     return JSON.stringify(
       {

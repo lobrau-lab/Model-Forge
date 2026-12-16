@@ -69,16 +69,18 @@ import { BlueprintStudio } from './components/forge/BlueprintStudio';
 import { TensorExplorer } from './components/forge/TensorExplorer';
 import { MemoryEstimator } from './components/forge/MemoryEstimator';
 import { ExportVerifyView } from './components/forge/ExportVerifyView';
+import { GrowTrainStudio } from './components/forge/GrowTrainStudio';
 
-type WorkspaceTab = 'topology' | 'architect' | 'tensors' | 'memory' | 'export';
+type WorkspaceTab = 'grow' | 'topology' | 'architect' | 'specs' | 'export';
 
 const FAMILY_OPTIONS: Array<{ value: ArchitectureFamily; label: string }> = [
-  { value: 'qwen2', label: 'Qwen 2.5' },
+  { value: 'hybrid-deltanet', label: 'DeltaNet Hybrid' },
   { value: 'qwen3', label: 'Qwen 3' },
-  { value: 'llama', label: 'Llama' },
+  { value: 'qwen2', label: 'Qwen 2.5' },
   { value: 'deepseek-mla', label: 'DeepSeek MLA' },
-  { value: 'mamba', label: 'Mamba SSM' },
   { value: 'moe', label: 'Sparse MoE' },
+  { value: 'llama', label: 'Llama' },
+  { value: 'mamba', label: 'Mamba SSM' },
   { value: 'gpt2', label: 'GPT-2' },
   { value: 'bert', label: 'BERT' },
   { value: 'custom', label: 'Custom / Exp' },
@@ -86,11 +88,12 @@ const FAMILY_OPTIONS: Array<{ value: ArchitectureFamily; label: string }> = [
 
 export default function App() {
   const [arch, setArch] = useState<ModelArchitecture>(() => ({
-    ...PRESET_CATALOG['qwen3-micro'].config,
-    blueprint: structuredClone(BLUEPRINT_TEMPLATES['qwen3-qknorm'].blueprint),
+    ...structuredClone(PRESET_CATALOG['m5-hydra-24b-a3b'].config),
+    blueprint: structuredClone(BLUEPRINT_TEMPLATES['m5-deltanet-moe-mtp'].blueprint),
   }));
 
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('topology');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('grow');
+  const [specsSubTab, setSpecsSubTab] = useState<'memory' | 'tensors'>('memory');
   const [isForging, setIsForging] = useState(false);
   const [forgeProgress, setForgeProgress] = useState<{ done: number; total: number; tensor: string } | null>(null);
   const [logs, setLogs] = useState<Array<{ time: string; msg: string; type: 'info' | 'success' | 'error' }>>([]);
@@ -128,7 +131,18 @@ export default function App() {
   const handleFamilySelect = (family: ArchitectureFamily) => {
     updateArch((prev) => {
       const next: ModelArchitecture = { ...prev, architecture: family };
-      if (family === 'qwen2') {
+      if (family === 'hybrid-deltanet') {
+        next.hybridRatio = prev.hybridRatio || 3;
+        next.useQKNorm = true;
+        next.normType = 'qk-norm';
+        next.attentionBias = false;
+        next.ropeTheta = 1000000;
+        next.vocabSource = 'qwen-bpe';
+        next.numExperts = prev.numExperts && prev.numExperts > 1 ? prev.numExperts : 32;
+        next.expertsPerToken = prev.expertsPerToken || 4;
+        next.numSharedExperts = prev.numSharedExperts ?? 1;
+        next.mtpHeads = prev.mtpHeads ?? 2;
+      } else if (family === 'qwen2') {
         next.attentionBias = true;
         next.useQKNorm = false;
         next.normType = 'rmsnorm';
@@ -195,8 +209,15 @@ export default function App() {
       return;
     }
 
-    if (audit.paramCount >= 1_000_000_000) {
-      toast.warning('Model exceeds 1B parameters. Browser memory limits may apply.');
+    if (audit.estimatedFileBytes > 1024 * 1024 * 1024) {
+      const msg = `${arch.name} requires ${formatBytes(audit.estimatedFileBytes)} in RAM, exceeding single-tab browser allocation. Load a Stage 1 Seed Embryo in Grow & M5 for in-browser tensor building, or export the M5 Python Growth Pipeline + config.json for native Apple Silicon training.`;
+      addLog(msg, 'error');
+      toast.warning(msg);
+      return;
+    }
+
+    if (audit.paramCount >= 100_000_000) {
+      toast.info(`Building ${formatParams(audit.paramCount)} model (${formatBytes(audit.estimatedFileBytes)}) in browser...`);
     }
 
     setIsForging(true);
@@ -301,20 +322,22 @@ export default function App() {
   };
 
   const showMoEControls =
+    arch.architecture === 'hybrid-deltanet' ||
     arch.architecture === 'moe' ||
     arch.architecture === 'deepseek-mla' ||
     arch.architecture === 'qwen3' ||
     arch.architecture === 'custom';
 
   const navItems: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'grow', label: 'Grow & M5' },
     { id: 'topology', label: 'Topology' },
     { id: 'architect', label: 'Architect' },
-    { id: 'tensors', label: 'Tensors' },
-    { id: 'memory', label: 'Memory' },
+    { id: 'specs', label: 'Specs' },
     { id: 'export', label: 'Export' },
   ];
 
   const groupedPresets = {
+    'M5 Frontier (10–15 GB)': Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'M5 Frontier (10–15 GB)'),
     Qwen: Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Qwen'),
     'Llama & Classic': Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Llama & Classic'),
     'Experimental & MoE': Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Experimental & MoE'),
@@ -435,7 +458,7 @@ export default function App() {
               {/* Family Selector Grid */}
               <div className="space-y-2">
                 <Label className="text-xs text-muted-foreground">Architecture Family</Label>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
                   {FAMILY_OPTIONS.map((fam) => {
                     const active = arch.architecture === fam.value;
                     return (
@@ -443,7 +466,7 @@ export default function App() {
                         key={fam.value}
                         type="button"
                         onClick={() => handleFamilySelect(fam.value)}
-                        className={`h-8 px-2 text-[11px] rounded-md border transition-colors whitespace-nowrap truncate ${
+                        className={`h-8 px-2.5 text-[11px] rounded-md border transition-colors whitespace-nowrap truncate ${
                           active
                             ? 'bg-primary text-primary-foreground border-primary font-medium'
                             : 'bg-secondary/70 text-muted-foreground border-border hover:text-foreground hover:bg-accent'
@@ -476,7 +499,7 @@ export default function App() {
                   <Slider
                     value={[arch.hiddenSize]}
                     min={64}
-                    max={4096}
+                    max={8192}
                     step={64}
                     onValueChange={(v) =>
                       updateArch({ ...arch, hiddenSize: Array.isArray(v) ? v[0] : v })
@@ -492,7 +515,7 @@ export default function App() {
                   <Slider
                     value={[arch.numLayers]}
                     min={1}
-                    max={64}
+                    max={80}
                     step={1}
                     onValueChange={(v) =>
                       updateArch({ ...arch, numLayers: Array.isArray(v) ? v[0] : v })
@@ -508,7 +531,7 @@ export default function App() {
                   <Slider
                     value={[arch.intermediateSize]}
                     min={256}
-                    max={16384}
+                    max={24576}
                     step={128}
                     onValueChange={(v) =>
                       updateArch({ ...arch, intermediateSize: Array.isArray(v) ? v[0] : v })
@@ -675,7 +698,7 @@ export default function App() {
                 <Slider
                   value={[arch.maxPositionEmbeddings]}
                   min={512}
-                  max={65536}
+                  max={131072}
                   step={512}
                   onValueChange={(v) =>
                     updateArch({ ...arch, maxPositionEmbeddings: Array.isArray(v) ? v[0] : v })
@@ -789,6 +812,70 @@ export default function App() {
                     onCheckedChange={(checked) => updateArch({ ...arch, useQKNorm: checked })}
                   />
                 </label>
+              </div>
+
+              {/* M5 Frontier Primitives: Hybrid DeltaNet Ratio, MTP Speculative Heads, Recursive Depth Loops */}
+              <div className="space-y-3 pt-2 border-t border-border">
+                <div className="text-xs font-medium text-foreground">
+                  Frontier Primitives (MTP & Depth Scaling)
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">MTP Speculative Heads</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={4}
+                      value={arch.mtpHeads ?? 0}
+                      onChange={(e) =>
+                        updateArch({
+                          ...arch,
+                          mtpHeads: Math.max(0, Math.min(4, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">Recursive Depth Loops</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={4}
+                      value={arch.depthLoops ?? 1}
+                      onChange={(e) =>
+                        updateArch({
+                          ...arch,
+                          depthLoops: Math.max(1, Math.min(4, Number(e.target.value) || 1)),
+                        })
+                      }
+                      className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                    />
+                  </div>
+                </div>
+
+                {arch.architecture === 'hybrid-deltanet' && (
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] text-muted-foreground">
+                      DeltaNet : Full GQA Ratio
+                    </Label>
+                    <Select
+                      value={String(arch.hybridRatio ?? 3)}
+                      onValueChange={(v) => updateArch({ ...arch, hybridRatio: Number(v) })}
+                    >
+                      <SelectTrigger className="bg-secondary border-border h-8 text-xs font-mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="bg-popover border-border">
+                        <SelectItem value="1" className="text-xs font-mono">1:1 (50% Linear / 50% GQA)</SelectItem>
+                        <SelectItem value="2" className="text-xs font-mono">2:1 (67% DeltaNet / 33% GQA)</SelectItem>
+                        <SelectItem value="3" className="text-xs font-mono">3:1 (Qwen3.5 Standard — 75% Linear)</SelectItem>
+                        <SelectItem value="4" className="text-xs font-mono">4:1 (80% DeltaNet / 20% GQA)</SelectItem>
+                        <SelectItem value="7" className="text-xs font-mono">7:1 (87.5% Ultra-Long Context)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
               </div>
 
               {/* Conditional MoE Controls */}
@@ -1094,6 +1181,19 @@ export default function App() {
 
         {/* Center Workspace Viewport */}
         <section className="bg-background min-w-0 min-h-0 overflow-hidden flex flex-col">
+          {workspaceTab === 'grow' && (
+            <GrowTrainStudio
+              arch={arch}
+              generatedTensors={generatedTensors}
+              onApplyArchitecture={updateArch}
+              onReplaceTensors={(nextTensors, msg) => {
+                setGeneratedTensors(nextTensors);
+                addLog(msg, 'success');
+              }}
+              onLog={addLog}
+            />
+          )}
+
           {workspaceTab === 'topology' && (
             <TopologyView
               arch={arch}
@@ -1116,25 +1216,55 @@ export default function App() {
             />
           )}
 
-          {workspaceTab === 'tensors' && (
-            <TensorExplorer
-              descriptors={descriptors}
-              generatedTensors={generatedTensors}
-              onBuildTensors={handleBuildTensors}
-              isForging={isForging}
-            />
-          )}
-
-          {workspaceTab === 'memory' && (
-            <MemoryEstimator
-              arch={arch}
-              onSelectQuantization={(q) =>
-                updateArch({
-                  ...arch,
-                  exportConfig: { ...arch.exportConfig, quantization: q },
-                })
-              }
-            />
+          {workspaceTab === 'specs' && (
+            <div className="h-full flex flex-col min-h-0 overflow-hidden">
+              <div className="px-6 pt-4 pb-2 border-b border-border bg-card/40 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-1 p-1 bg-secondary rounded-md border border-border">
+                  <button
+                    type="button"
+                    onClick={() => setSpecsSubTab('memory')}
+                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap ${
+                      specsSubTab === 'memory'
+                        ? 'bg-accent text-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    M5 Memory & Qwen Benchmarks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSpecsSubTab('tensors')}
+                    className={`px-3 py-1 text-xs rounded-sm transition-colors whitespace-nowrap ${
+                      specsSubTab === 'tensors'
+                        ? 'bg-accent text-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Tensor Plan & Distributions ({descriptors.length})
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {specsSubTab === 'memory' ? (
+                  <MemoryEstimator
+                    arch={arch}
+                    onSelectQuantization={(q) =>
+                      updateArch({
+                        ...arch,
+                        exportConfig: { ...arch.exportConfig, quantization: q },
+                      })
+                    }
+                  />
+                ) : (
+                  <TensorExplorer
+                    descriptors={descriptors}
+                    generatedTensors={generatedTensors}
+                    onBuildTensors={handleBuildTensors}
+                    isForging={isForging}
+                  />
+                )}
+              </div>
+            </div>
           )}
 
           {workspaceTab === 'export' && (
@@ -1172,10 +1302,32 @@ export default function App() {
             )}
             <div className="flex justify-between py-2">
               <span className="text-muted-foreground">Est. Binary Size</span>
-              <span className="tabular-num font-medium text-foreground">
+              <span
+                className={`tabular-num font-medium ${
+                  audit.estimatedFileBytes >= 9.5 * 1024 ** 3 && audit.estimatedFileBytes <= 15.5 * 1024 ** 3
+                    ? 'text-emerald-400'
+                    : 'text-foreground'
+                }`}
+              >
                 {formatBytes(audit.estimatedFileBytes)}
               </span>
             </div>
+            {(arch.depthLoops ?? 1) > 1 && (
+              <div className="flex justify-between py-2">
+                <span className="text-muted-foreground">Virtual Depth</span>
+                <span className="tabular-num text-primary font-medium">
+                  {arch.numLayers}L × {arch.depthLoops} = {audit.effectiveVirtualLayers}L
+                </span>
+              </div>
+            )}
+            {(arch.mtpHeads ?? 0) > 0 && (
+              <div className="flex justify-between py-2">
+                <span className="text-muted-foreground">MTP Heads</span>
+                <span className="tabular-num text-primary font-medium">
+                  +{arch.mtpHeads} speculative
+                </span>
+              </div>
+            )}
             <div className="flex justify-between py-2">
               <span className="text-muted-foreground">Tensors</span>
               <span className="tabular-num text-foreground">{audit.tensorCount}</span>

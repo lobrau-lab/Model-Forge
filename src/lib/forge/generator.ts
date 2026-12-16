@@ -63,7 +63,6 @@ export function resolveSymbolicShape(shape: (string | number)[], arch: ModelArch
     convKernelSize: arch.convKernelSize || 4,
   };
 
-  // Inject user-defined experimental symbolic dimensions
   if (arch.blueprint?.customDimensions) {
     for (const dim of arch.blueprint.customDimensions) {
       if (dim.key.trim()) {
@@ -139,6 +138,25 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     });
   };
 
+  const appendFrontierAugments = () => {
+    // Recursive Depth Sharing gates
+    const loops = Math.max(1, arch.depthLoops || 1);
+    if (loops > 1) {
+      for (let l = 0; l < loops; l++) {
+        pushDesc(`model.depth_loop_gate.${l}.weight`, [arch.hiddenSize], 'norm', false, 'sigmoid', 'recurrent');
+      }
+    }
+
+    // Multi-Token Prediction (MTP) Speculative Heads
+    const mtpHeads = Math.max(0, Math.min(4, arch.mtpHeads || 0));
+    for (let k = 0; k < mtpHeads; k++) {
+      pushDesc(`mtp.${k}.enorm.weight`, [arch.hiddenSize], 'mtp', false, 'none', 'skip');
+      pushDesc(`mtp.${k}.hnorm.weight`, [arch.hiddenSize], 'mtp', false, 'none', 'skip');
+      pushDesc(`mtp.${k}.eh_proj.weight`, [arch.hiddenSize, arch.hiddenSize * 2], 'mtp', true, 'silu', 'skip');
+      pushDesc(`mtp.${k}.final_norm.weight`, [arch.hiddenSize], 'mtp', false, 'none', 'skip');
+    }
+  };
+
   // Custom / Brand-New Experimental Blueprint
   if (arch.architecture === 'custom' && arch.blueprint) {
     const numExperts = Math.max(1, arch.numExperts || 4);
@@ -156,9 +174,7 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
       if (repeatMode === 'per-expert') {
         for (let i = 0; i < arch.numLayers; i++) {
           for (let e = 0; e < numExperts; e++) {
-            const name = layer.name
-              .replaceAll('{i}', String(i))
-              .replaceAll('{e}', String(e));
+            const name = layer.name.replaceAll('{i}', String(i)).replaceAll('{e}', String(e));
             pushDesc(name, shape, layer.type, quantizable, layer.activation, layer.connection);
           }
         }
@@ -176,7 +192,67 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     return descriptors;
   }
 
-  // Qwen 2 / Qwen 2.5 (GQA + QKV biases + SwiGLU FFN)
+  // Hybrid Gated DeltaNet + QK-Norm GQA + Optional Sparse MoE (Qwen 3.5+ / M5 Hydra Paradigm)
+  if (arch.architecture === 'hybrid-deltanet') {
+    const ratio = Math.max(1, arch.hybridRatio ?? 3); // 3 DeltaNet layers per 1 full GQA layer
+    const convK = Math.max(2, arch.convKernelSize || 4);
+    const numExperts = arch.numExperts && arch.numExperts > 1 ? arch.numExperts : 0;
+    const sharedExperts = arch.numSharedExperts || 0;
+
+    pushDesc('model.embed_tokens.weight', [arch.vocabSize, arch.hiddenSize], 'embedding', true, 'none', 'sequential');
+
+    for (let i = 0; i < arch.numLayers; i++) {
+      const p = `model.layers.${i}`;
+      const isFullAttention = (i + 1) % (ratio + 1) === 0;
+      pushDesc(`${p}.input_layernorm.weight`, [arch.hiddenSize], 'norm', false, 'none', 'sequential');
+
+      if (isFullAttention) {
+        pushDesc(`${p}.self_attn.q_proj.weight`, [qDim, arch.hiddenSize], 'attention', true, 'none', 'gqa');
+        pushDesc(`${p}.self_attn.q_norm.weight`, [headDim], 'norm', false, 'none', 'sequential');
+        pushDesc(`${p}.self_attn.k_proj.weight`, [kvDim, arch.hiddenSize], 'attention', true, 'none', 'gqa');
+        pushDesc(`${p}.self_attn.k_norm.weight`, [headDim], 'norm', false, 'none', 'sequential');
+        pushDesc(`${p}.self_attn.v_proj.weight`, [kvDim, arch.hiddenSize], 'attention', true, 'none', 'gqa');
+        pushDesc(`${p}.self_attn.o_proj.weight`, [arch.hiddenSize, qDim], 'attention', true, 'none', 'residual');
+      } else {
+        pushDesc(`${p}.linear_attn.in_proj_qkv.weight`, [arch.hiddenSize * 3, arch.hiddenSize], 'deltanet', true, 'silu', 'recurrent');
+        pushDesc(`${p}.linear_attn.in_proj_g.weight`, [arch.hiddenSize, arch.hiddenSize], 'deltanet', true, 'sigmoid', 'parallel');
+        pushDesc(`${p}.linear_attn.conv1d.weight`, [arch.hiddenSize * 3, convK], 'conv1d', false, 'silu', 'sequential');
+        pushDesc(`${p}.linear_attn.beta_proj.weight`, [arch.numHeads, arch.hiddenSize], 'deltanet', false, 'sigmoid', 'recurrent');
+        pushDesc(`${p}.linear_attn.a_log`, [arch.numHeads], 'deltanet', false, 'none', 'recurrent');
+        pushDesc(`${p}.linear_attn.o_norm.weight`, [arch.hiddenSize], 'norm', false, 'none', 'sequential');
+        pushDesc(`${p}.linear_attn.out_proj.weight`, [arch.hiddenSize, arch.hiddenSize], 'deltanet', true, 'none', 'residual');
+      }
+
+      pushDesc(`${p}.post_attention_layernorm.weight`, [arch.hiddenSize], 'norm', false, 'none', 'sequential');
+
+      if (numExperts > 1) {
+        pushDesc(`${p}.mlp.gate.weight`, [numExperts, arch.hiddenSize], 'router', false, 'none', 'parallel');
+        for (let e = 0; e < numExperts; e++) {
+          pushDesc(`${p}.mlp.experts.${e}.gate_proj.weight`, [arch.intermediateSize, arch.hiddenSize], 'moe', true, arch.activation || 'swiglu', 'parallel');
+          pushDesc(`${p}.mlp.experts.${e}.up_proj.weight`, [arch.intermediateSize, arch.hiddenSize], 'moe', true, 'silu', 'parallel');
+          pushDesc(`${p}.mlp.experts.${e}.down_proj.weight`, [arch.hiddenSize, arch.intermediateSize], 'moe', true, 'none', 'residual');
+        }
+        if (sharedExperts > 0) {
+          pushDesc(`${p}.mlp.shared_expert.gate_proj.weight`, [arch.intermediateSize * sharedExperts, arch.hiddenSize], 'mlp', true, 'swiglu', 'parallel');
+          pushDesc(`${p}.mlp.shared_expert.up_proj.weight`, [arch.intermediateSize * sharedExperts, arch.hiddenSize], 'mlp', true, 'silu', 'parallel');
+          pushDesc(`${p}.mlp.shared_expert.down_proj.weight`, [arch.hiddenSize, arch.intermediateSize * sharedExperts], 'mlp', true, 'none', 'residual');
+        }
+      } else {
+        pushDesc(`${p}.mlp.gate_proj.weight`, [arch.intermediateSize, arch.hiddenSize], 'mlp', true, arch.activation || 'swiglu', 'parallel');
+        pushDesc(`${p}.mlp.up_proj.weight`, [arch.intermediateSize, arch.hiddenSize], 'mlp', true, 'silu', 'parallel');
+        pushDesc(`${p}.mlp.down_proj.weight`, [arch.hiddenSize, arch.intermediateSize], 'mlp', true, 'none', 'residual');
+      }
+    }
+
+    pushDesc('model.norm.weight', [arch.hiddenSize], 'norm', false, 'none', 'sequential');
+    if (!arch.tieWordEmbeddings) {
+      pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
+    }
+    appendFrontierAugments();
+    return descriptors;
+  }
+
+  // Qwen 2 / Qwen 2.5
   if (arch.architecture === 'qwen2') {
     const useQkvBias = arch.attentionBias ?? true;
     const useMlpBias = arch.mlpBias ?? false;
@@ -205,10 +281,11 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
-  // Qwen 3 (QK-Norm + independent head_dim + optional Qwen3-MoE experts)
+  // Qwen 3 (QK-Norm + independent head_dim + optional Qwen3-MoE)
   if (arch.architecture === 'qwen3') {
     const useQKNorm = arch.useQKNorm ?? true;
     const numExperts = arch.numExperts && arch.numExperts > 1 ? arch.numExperts : 0;
@@ -249,10 +326,11 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
-  // DeepSeek Multi-Head Latent Attention (MLA) + Shared & Routed MoE
+  // DeepSeek Multi-Head Latent Attention (MLA) + MoE
   if (arch.architecture === 'deepseek-mla') {
     const kvRank = Math.max(16, arch.kvLoraRank || 64);
     const qRank = Math.max(16, arch.qLoraRank || 96);
@@ -290,10 +368,11 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
-  // Mamba Selective State-Space Model (SSM)
+  // Mamba SSM
   if (arch.architecture === 'mamba') {
     const dInner = Math.max(arch.hiddenSize, arch.intermediateSize);
     const dState = Math.max(4, arch.ssmStateSize || 16);
@@ -320,6 +399,7 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
@@ -349,6 +429,7 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
@@ -401,10 +482,11 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
     if (!arch.tieWordEmbeddings) {
       pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
     }
+    appendFrontierAugments();
     return descriptors;
   }
 
-  // Default: Llama (GQA + SwiGLU + optional QK-Norm/Bias)
+  // Default: Llama
   const useQKNorm = arch.useQKNorm ?? false;
   const useAttnBias = arch.attentionBias ?? false;
   pushDesc('model.embed_tokens.weight', [arch.vocabSize, arch.hiddenSize], 'embedding', true, 'none', 'sequential');
@@ -429,14 +511,11 @@ export function buildTensorDescriptors(arch: ModelArchitecture): TensorDescripto
   if (!arch.tieWordEmbeddings) {
     pushDesc('lm_head.weight', [arch.vocabSize, arch.hiddenSize], 'linear', true, 'none', 'sequential');
   }
+  appendFrontierAugments();
 
   return descriptors;
 }
 
-/**
- * Forks any built-in architecture (Qwen2, Qwen3, Llama, DeepSeek MLA, Mamba, GPT-2, BERT, MoE)
- * into a clean, editable Custom Blueprint by collapsing layer 0 / expert 0 patterns into symbolic rules.
- */
 export function convertArchitectureToBlueprint(arch: ModelArchitecture): ModelBlueprint {
   const probeArch: ModelArchitecture = {
     ...arch,
@@ -500,9 +579,6 @@ export function convertArchitectureToBlueprint(arch: ModelArchitecture): ModelBl
   };
 }
 
-/**
- * Audit architecture validity, constraints, dimensions, and parameter breakdown.
- */
 export function auditArchitecture(arch: ModelArchitecture): ArchitectureAudit {
   const descriptors = buildTensorDescriptors(arch);
   const issues: ValidationIssue[] = [];
@@ -531,19 +607,30 @@ export function auditArchitecture(arch: ModelArchitecture): ArchitectureAudit {
     seenNames.add(d.name);
 
     if (d.layerType === 'embedding') breakdown.embeddings += d.elementCount;
-    else if (d.layerType === 'attention' || d.layerType === 'ssm' || d.layerType === 'conv1d') breakdown.attention += d.elementCount;
-    else if (d.layerType === 'mlp' || d.layerType === 'moe' || d.layerType === 'router') breakdown.mlp += d.elementCount;
-    else if (d.layerType === 'norm') breakdown.norms += d.elementCount;
-    else breakdown.other += d.elementCount;
+    else if (
+      d.layerType === 'attention' ||
+      d.layerType === 'deltanet' ||
+      d.layerType === 'ssm' ||
+      d.layerType === 'conv1d'
+    ) {
+      breakdown.attention += d.elementCount;
+    } else if (d.layerType === 'mlp' || d.layerType === 'moe' || d.layerType === 'router') {
+      breakdown.mlp += d.elementCount;
+    } else if (d.layerType === 'norm') {
+      breakdown.norms += d.elementCount;
+    } else {
+      breakdown.other += d.elementCount;
+    }
   }
 
-  // Active parameter estimate for sparse MoE architectures
   const numExperts = Math.max(1, arch.numExperts || 1);
   const activeExperts = Math.min(numExperts, Math.max(1, arch.expertsPerToken || 2));
   const activeParamCount =
     moeRoutedParams > 0 && numExperts > 1
       ? Math.round(paramCount - moeRoutedParams + (moeRoutedParams * activeExperts) / numExperts)
       : paramCount;
+
+  const effectiveVirtualLayers = arch.numLayers * Math.max(1, arch.depthLoops || 1);
 
   if (!arch.name.trim()) {
     issues.push({
@@ -597,9 +684,9 @@ export function auditArchitecture(arch: ModelArchitecture): ArchitectureAudit {
 
   if (estimatedFileBytes > 512 * 1024 * 1024) {
     issues.push({
-      severity: 'warning',
-      code: 'LARGE_BROWSER_ALLOC',
-      message: `Estimated allocation (${(estimatedFileBytes / 1024 / 1024).toFixed(0)} MB) is large for in-browser generation.`,
+      severity: 'info',
+      code: 'LARGE_MODEL_PIPELINE',
+      message: `Target binary is ${(estimatedFileBytes / 1024 / 1024 / 1024).toFixed(2)} GB — use the Grow & Train studio to export the M5 MLX/PyTorch growth bundle or forge a compact seed in-browser.`,
     });
   }
 
@@ -608,6 +695,7 @@ export function auditArchitecture(arch: ModelArchitecture): ArchitectureAudit {
     valid: !hasError,
     paramCount,
     activeParamCount,
+    effectiveVirtualLayers,
     tensorCount: descriptors.length,
     estimatedFileBytes,
     breakdown,
@@ -629,8 +717,7 @@ function initializeWeights(
     return out;
   }
 
-  if (desc.name.endsWith('.A_log')) {
-    // Mamba HiPPO-style log-decay initialization
+  if (desc.name.endsWith('.A_log') || desc.name.endsWith('.a_log')) {
     const dState = desc.shape[desc.shape.length - 1] || 16;
     for (let i = 0; i < n; i++) {
       out[i] = Math.log((i % dState) + 1);

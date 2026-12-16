@@ -76,6 +76,9 @@ export function TopologyView({
               : arch.numKVHeads && arch.numKVHeads < arch.numHeads
                 ? `Grouped-Query Attention (${arch.numHeads}Q / ${arch.numKVHeads}KV)`
                 : `Multi-Head Attention (${arch.numHeads} Heads)`;
+      } else if (t.layerType === 'deltanet') {
+        groupKey = 'deltanet_mixer';
+        label = `Gated DeltaNet Linear Attention (${arch.hybridRatio ?? 3}:1 Hybrid)`;
       } else if (t.layerType === 'ssm' || t.layerType === 'conv1d') {
         groupKey = 'ssm_mixer';
         label = 'Selective State-Space / Conv1D Mixer';
@@ -128,7 +131,7 @@ export function TopologyView({
     { label: 'Attention / Mixer', value: audit.breakdown.attention, color: 'bg-sky-400' },
     { label: 'MLP / MoE', value: audit.breakdown.mlp, color: 'bg-indigo-400' },
     { label: 'Norms', value: audit.breakdown.norms, color: 'bg-slate-400' },
-    { label: 'Head / Other', value: audit.breakdown.other, color: 'bg-teal-400' },
+    { label: 'Head / MTP / Other', value: audit.breakdown.other, color: 'bg-teal-400' },
   ].filter((item) => item.value > 0);
 
   return (
@@ -142,13 +145,22 @@ export function TopologyView({
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground mt-1">
             <span>Family: {familyName}</span>
             <span aria-hidden="true">·</span>
-            <span className="tabular-num">{arch.numLayers} layers</span>
+            <span className="tabular-num">
+              {arch.numLayers} layers
+              {(arch.depthLoops || 1) > 1 ? ` (${audit.effectiveVirtualLayers}L virtual)` : ''}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="tabular-num">d_model {arch.hiddenSize}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-num">head_dim {headDim}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-num">kv_dim {kvDim}</span>
+            {arch.mtpHeads && arch.mtpHeads > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-num text-primary">{arch.mtpHeads} MTP heads</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>Pos: {(arch.positionalEncoding || 'rope').toUpperCase()}</span>
           </div>

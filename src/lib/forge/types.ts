@@ -1,6 +1,7 @@
 export type QuantizationType = 'F32' | 'F16' | 'BF16' | 'Q8_0' | 'Q4_0' | 'Q4_K_M';
 
 export type ArchitectureFamily =
+  | 'hybrid-deltanet'
   | 'qwen2'
   | 'qwen3'
   | 'llama'
@@ -26,19 +27,29 @@ export type PositionalEncoding = 'rope' | 'yarn' | 'alibi' | 'learned' | 'nope';
 
 export type NormType = 'rmsnorm' | 'layernorm' | 'qk-norm' | 'groupnorm' | 'none';
 
-export type AttentionVariant = 'mha' | 'gqa' | 'mqa' | 'mla' | 'sliding-window' | 'linear' | 'ssm';
+export type AttentionVariant =
+  | 'mha'
+  | 'gqa'
+  | 'mqa'
+  | 'mla'
+  | 'deltanet-hybrid'
+  | 'sliding-window'
+  | 'linear'
+  | 'ssm';
 
 export type LayerType =
   | 'embedding'
   | 'linear'
   | 'norm'
   | 'attention'
+  | 'deltanet'
   | 'mlp'
   | 'moe'
   | 'ssm'
   | 'conv1d'
   | 'router'
   | 'memory'
+  | 'mtp'
   | 'custom';
 
 export type ActivationType =
@@ -75,7 +86,7 @@ export interface LayerDefinition {
   id?: string;
   type: LayerType;
   name: string;
-  shape: (string | number)[]; // supports symbolic dims e.g. ['vocabSize', 'hiddenSize'] or customDimensions
+  shape: (string | number)[];
   repeat?: 'once' | 'per-layer' | 'per-expert';
   activation?: ActivationType;
   connection?: ConnectionPattern;
@@ -95,7 +106,7 @@ export interface CustomMetadataEntry {
 
 export interface ModelBlueprint {
   description?: string;
-  customFamilyName?: string; // e.g. 'rwkv7', 'titans-memory', 'jamba-hybrid'
+  customFamilyName?: string;
   customDimensions?: CustomDimension[];
   customMetadata?: CustomMetadataEntry[];
   layers: LayerDefinition[];
@@ -107,7 +118,7 @@ export interface ModelArchitecture {
   numLayers: number;
   numHeads: number;
   numKVHeads?: number;
-  headDim?: number; // explicit override (e.g. Qwen3 uses head_dim=128 independent of hidden/heads)
+  headDim?: number;
   intermediateSize: number;
   vocabSize: number;
   maxPositionEmbeddings: number;
@@ -120,19 +131,23 @@ export interface ModelArchitecture {
   ropeTheta?: number;
   ropeScalingFactor?: number;
   rmsNormEps?: number;
-  attentionBias?: boolean; // Qwen2 uses QKV bias
+  attentionBias?: boolean;
   mlpBias?: boolean;
-  useQKNorm?: boolean; // Qwen3 uses QK-Norm
+  useQKNorm?: boolean;
   slidingWindow?: number;
   tieWordEmbeddings?: boolean;
+  // Frontier M5 / Qwen 3.5+ capabilities
+  hybridRatio?: number; // e.g. 3 means 3 linear/DeltaNet layers per 1 full GQA layer
+  mtpHeads?: number; // Multi-Token Prediction speculative heads (0..4)
+  depthLoops?: number; // Recursive depth sharing multiplier (1 = standard, 2 = 2x virtual depth)
   // MoE & Latent / SSM parameters
   numExperts?: number;
   expertsPerToken?: number;
   numSharedExperts?: number;
-  kvLoraRank?: number; // DeepSeek MLA
-  qLoraRank?: number; // DeepSeek MLA
-  ssmStateSize?: number; // Mamba SSM
-  convKernelSize?: number; // Mamba / Hybrid Conv1D
+  kvLoraRank?: number;
+  qLoraRank?: number;
+  ssmStateSize?: number;
+  convKernelSize?: number;
   activation?: ActivationType;
   initMethod?: InitMethod;
   seed?: number;
@@ -182,7 +197,8 @@ export interface ValidationIssue {
 export interface ArchitectureAudit {
   valid: boolean;
   paramCount: number;
-  activeParamCount: number; // differs from paramCount for MoE
+  activeParamCount: number;
+  effectiveVirtualLayers: number;
   tensorCount: number;
   estimatedFileBytes: number;
   breakdown: {
@@ -215,4 +231,63 @@ export interface InspectedFileReport {
   sha256?: string;
   valid: boolean;
   issues: string[];
+}
+
+// Universal Inference Server & Teacher–Student Growth Types
+export type ServerProviderType =
+  | 'llama-cpp'
+  | 'mlx-lm'
+  | 'ollama'
+  | 'lm-studio'
+  | 'vllm'
+  | 'openai-compat';
+
+export interface InferenceServerConfig {
+  provider: ServerProviderType;
+  baseUrl: string;
+  apiKey: string;
+  teacherModel: string;
+  studentModel?: string;
+  temperature: number;
+  maxTokens: number;
+  requestLogprobs: boolean;
+}
+
+export interface DistillationSample {
+  id: string;
+  stageId: string;
+  domain: string;
+  prompt: string;
+  teacherResponse: string;
+  reasoningTrace?: string;
+  teacherModel: string;
+  tokensGenerated: number;
+  latencyMs: number;
+  topLogprobsCaptured: boolean;
+  source: 'live-server' | 'synthetic-dry-run';
+  createdAt: string;
+}
+
+export type GrowthOperation =
+  | 'seed-init'
+  | 'curriculum-distill'
+  | 'net2wider'
+  | 'net2deeper'
+  | 'moe-upcycle'
+  | 'mtp-graft'
+  | 'grpo-qat-calibrate';
+
+export interface GrowthStageSpec {
+  id: string;
+  index: number;
+  title: string;
+  operation: GrowthOperation;
+  objective: string;
+  lossFormula: string;
+  recommendedTokensB: number;
+  targetArch: ModelArchitecture;
+  estimatedParams: number;
+  activeParams: number;
+  estimatedM5SizeBytes: number;
+  prompts: Array<{ domain: string; prompt: string }>;
 }
