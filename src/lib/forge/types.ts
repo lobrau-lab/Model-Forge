@@ -1,4 +1,4 @@
-export type QuantizationType = 'F32' | 'F16' | 'BF16' | 'Q8_0' | 'Q4_0' | 'Q4_K_M';
+export type QuantizationType = 'F32' | 'F16' | 'BF16' | 'Q8_0' | 'Q4_0' | 'Q4_K_M' | 'IQ4_NL';
 
 export type ArchitectureFamily =
   | 'hybrid-deltanet'

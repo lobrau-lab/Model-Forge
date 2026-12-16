@@ -30,7 +30,7 @@ interface MemoryEstimatorProps {
   onSelectQuantization: (q: QuantizationType) => void;
 }
 
-const QUANT_LIST: QuantizationType[] = ['F32', 'F16', 'BF16', 'Q8_0', 'Q4_0', 'Q4_K_M'];
+const QUANT_LIST: QuantizationType[] = ['F32', 'F16', 'BF16', 'Q8_0', 'Q4_0', 'Q4_K_M', 'IQ4_NL'];
 
 const TRAINING_METHODS: TrainingMethodId[] = [
   'qlora-4bit',

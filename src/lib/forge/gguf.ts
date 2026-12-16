@@ -23,6 +23,7 @@ export enum GGMLType {
   Q4_0 = 2,
   Q8_0 = 8,
   Q4_K = 12,
+  IQ4_NL = 20,
   BF16 = 30,
 }
 
@@ -40,6 +41,8 @@ function mapDtypeToGGML(dtype: TensorInfo['dtype']): GGMLType {
       return GGMLType.Q4_0;
     case 'Q4_K_M':
       return GGMLType.Q4_K;
+    case 'IQ4_NL':
+      return GGMLType.IQ4_NL;
     default:
       return GGMLType.F32;
   }
@@ -57,6 +60,8 @@ function mapQuantToFileType(quant: ModelArchitecture['exportConfig']['quantizati
       return 7;
     case 'Q4_K_M':
       return 15;
+    case 'IQ4_NL':
+      return 25;
     case 'BF16':
       return 32;
   }

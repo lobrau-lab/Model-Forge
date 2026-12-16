@@ -33,6 +33,7 @@ function toSafetensorsEntry(tensor: TensorInfo): {
     case 'Q8_0':
     case 'Q4_0':
     case 'Q4_K_M':
+    case 'IQ4_NL':
       return { dtype: 'U8', shape: [rawBuffer.byteLength], buffer: rawBuffer };
     default:
       return { dtype: tensor.dtype, shape: tensor.shape, buffer: rawBuffer };

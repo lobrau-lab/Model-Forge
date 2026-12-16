@@ -15,6 +15,7 @@ const GGML_TYPE_NAMES: Record<number, string> = {
   [GGMLType.Q4_K]: 'Q4_K',
   13: 'Q5_K',
   14: 'Q6_K',
+  [GGMLType.IQ4_NL]: 'IQ4_NL',
   [GGMLType.BF16]: 'BF16',
 };
 
