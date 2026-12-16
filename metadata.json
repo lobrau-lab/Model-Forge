@@ -1,0 +1,6 @@
+{
+  "name": "Model Forge",
+  "description": "A technical tool for generating and exporting .GGUF and .safetensors model files with custom architectures.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
