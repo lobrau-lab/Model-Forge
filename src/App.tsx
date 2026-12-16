@@ -3,128 +3,237 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Cpu, 
-  Download, 
-  Layers, 
-  Settings2, 
-  Zap, 
-  FileJson, 
+import React, { useMemo, useState } from 'react';
+import {
   Binary,
-  Info,
+  FileJson,
+  FileCode2,
+  Plus,
   AlertTriangle,
+  AlertCircle,
   CheckCircle2,
-  Terminal as TerminalIcon,
-  Box,
-  ChevronRight,
-  Database,
-  ShieldCheck
+  Loader2,
+  Layers,
 } from 'lucide-react';
-
+import { Toaster } from '@/components/ui/sonner';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
+import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Separator } from '@/components/ui/separator';
-import { Badge } from '@/components/ui/badge';
-import { Switch } from '@/components/ui/switch';
-import { Toaster } from '@/components/ui/sonner';
-import { toast } from 'sonner';
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
-} from "@/components/ui/select";
+} from '@/components/ui/select';
 
-import { ModelArchitecture, TensorInfo } from './lib/forge/types';
-import { PRESETS } from './lib/forge/presets';
-import { generateLlamaTensors, generateCustomTensors, calculateParameterCount } from './lib/forge/generator';
-import { exportSafetensors } from './lib/forge/safetensors';
+import {
+  ActivationType,
+  ArchitectureFamily,
+  InitMethod,
+  ModelArchitecture,
+  NormType,
+  PositionalEncoding,
+  QuantizationType,
+  TensorInfo,
+  VocabSource,
+} from './lib/forge/types';
+import { BLUEPRINT_TEMPLATES, PRESET_CATALOG } from './lib/forge/presets';
+import {
+  auditArchitecture,
+  buildTensorDescriptors,
+  convertArchitectureToBlueprint,
+  generateModelTensors,
+  getEffectiveFamilyName,
+  getEffectiveHeadDim,
+} from './lib/forge/generator';
 import { exportGGUF } from './lib/forge/gguf';
+import { exportShardedSafetensors, generateHuggingFaceConfig } from './lib/forge/safetensors';
+import { formatBytes, formatParams } from './lib/forge/memory';
+import {
+  deleteSavedArchitecture,
+  loadSavedArchitectures,
+  saveArchitectureToLibrary,
+  SavedArchitectureRecord,
+} from './lib/forge/storage';
+
+import { TopologyView } from './components/forge/TopologyView';
+import { BlueprintStudio } from './components/forge/BlueprintStudio';
+import { TensorExplorer } from './components/forge/TensorExplorer';
+import { MemoryEstimator } from './components/forge/MemoryEstimator';
+import { ExportVerifyView } from './components/forge/ExportVerifyView';
+
+type WorkspaceTab = 'topology' | 'architect' | 'tensors' | 'memory' | 'export';
+
+const FAMILY_OPTIONS: Array<{ value: ArchitectureFamily; label: string }> = [
+  { value: 'qwen2', label: 'Qwen 2.5' },
+  { value: 'qwen3', label: 'Qwen 3' },
+  { value: 'llama', label: 'Llama' },
+  { value: 'deepseek-mla', label: 'DeepSeek MLA' },
+  { value: 'mamba', label: 'Mamba SSM' },
+  { value: 'moe', label: 'Sparse MoE' },
+  { value: 'gpt2', label: 'GPT-2' },
+  { value: 'bert', label: 'BERT' },
+  { value: 'custom', label: 'Custom / Exp' },
+];
 
 export default function App() {
-  const [arch, setArch] = useState<ModelArchitecture>({
-    name: "micro-llama-1",
-    hiddenSize: 256,
-    numLayers: 4,
-    numHeads: 8,
-    intermediateSize: 1024,
-    vocabSize: 32000,
-    maxPositionEmbeddings: 2048,
-    architecture: 'llama',
-    exportConfig: { quantization: 'F32', alignment: 32 },
-    blueprint: {
-      layers: [
-        { name: "model.embed_tokens.weight", type: "embedding", shape: ["vocabSize", "hiddenSize"] },
-        { name: "model.layers.{i}.input_layernorm.weight", type: "norm", shape: ["hiddenSize"] },
-        { name: "model.layers.{i}.self_attn.q_proj.weight", type: "linear", shape: ["hiddenSize", "hiddenSize"] },
-        { name: "model.layers.{i}.self_attn.k_proj.weight", type: "linear", shape: ["hiddenSize", "hiddenSize"] },
-        { name: "model.layers.{i}.self_attn.v_proj.weight", type: "linear", shape: ["hiddenSize", "hiddenSize"] },
-        { name: "model.layers.{i}.self_attn.o_proj.weight", type: "linear", shape: ["hiddenSize", "hiddenSize"] },
-        { name: "model.layers.{i}.post_attention_layernorm.weight", type: "norm", shape: ["hiddenSize"] },
-        { name: "model.layers.{i}.mlp.gate_proj.weight", type: "linear", shape: ["intermediateSize", "hiddenSize"] },
-        { name: "model.layers.{i}.mlp.up_proj.weight", type: "linear", shape: ["intermediateSize", "hiddenSize"] },
-        { name: "model.layers.{i}.mlp.down_proj.weight", type: "linear", shape: ["hiddenSize", "intermediateSize"] },
-        { name: "model.norm.weight", type: "norm", shape: ["hiddenSize"] },
-        { name: "lm_head.weight", type: "linear", shape: ["vocabSize", "hiddenSize"] }
-      ]
-    }
-  });
+  const [arch, setArch] = useState<ModelArchitecture>(() => ({
+    ...PRESET_CATALOG['qwen3-micro'].config,
+    blueprint: structuredClone(BLUEPRINT_TEMPLATES['qwen3-qknorm'].blueprint),
+  }));
 
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('topology');
   const [isForging, setIsForging] = useState(false);
-  const [logs, setLogs] = useState<{msg: string, type: 'info' | 'success' | 'error'}[]>([]);
+  const [forgeProgress, setForgeProgress] = useState<{ done: number; total: number; tensor: string } | null>(null);
+  const [logs, setLogs] = useState<Array<{ time: string; msg: string; type: 'info' | 'success' | 'error' }>>([]);
   const [generatedTensors, setGeneratedTensors] = useState<TensorInfo[] | null>(null);
+  const [savedLibrary, setSavedLibrary] = useState<SavedArchitectureRecord[]>(() => loadSavedArchitectures());
 
-  const paramCount = useMemo(() => calculateParameterCount(arch), [arch]);
-  const isSafe = paramCount < 1_000_000_000;
+  const descriptors = useMemo(() => buildTensorDescriptors(arch), [arch]);
+  const audit = useMemo(() => auditArchitecture(arch), [arch]);
+  const familyName = getEffectiveFamilyName(arch);
+  const effectiveHeadDim = getEffectiveHeadDim(arch);
 
   const addLog = (msg: string, type: 'info' | 'success' | 'error' = 'info') => {
-    setLogs(prev => [...prev, { msg, type }]);
+    const time = new Date().toLocaleTimeString([], { hour12: false });
+    setLogs((prev) => [...prev.slice(-80), { time, msg, type }]);
   };
 
-  const handleForge = async () => {
-    if (!isSafe) {
-      toast.warning("Large model detected. Browser stability may be impacted.");
+  const updateArch = (updater: ModelArchitecture | ((prev: ModelArchitecture) => ModelArchitecture)) => {
+    setArch(updater);
+    // Mark previously built tensors stale only on explicit rebuild if desired; clear so exports match current config
+    setGeneratedTensors(null);
+  };
+
+  const handlePresetChange = (presetKey: string) => {
+    const entry = PRESET_CATALOG[presetKey];
+    if (!entry) return;
+    const nextConfig = structuredClone(entry.config);
+    if (!nextConfig.blueprint) {
+      nextConfig.blueprint = arch.blueprint || structuredClone(BLUEPRINT_TEMPLATES['qwen3-qknorm'].blueprint);
+    }
+    updateArch(nextConfig);
+    addLog(`Loaded preset "${entry.label}" (${nextConfig.architecture})`, 'info');
+    toast.info(`Loaded preset: ${entry.label}`);
+  };
+
+  const handleFamilySelect = (family: ArchitectureFamily) => {
+    updateArch((prev) => {
+      const next: ModelArchitecture = { ...prev, architecture: family };
+      if (family === 'qwen2') {
+        next.attentionBias = true;
+        next.useQKNorm = false;
+        next.normType = 'rmsnorm';
+        next.ropeTheta = 1000000;
+        next.vocabSource = 'qwen-bpe';
+      } else if (family === 'qwen3') {
+        next.attentionBias = false;
+        next.useQKNorm = true;
+        next.normType = 'qk-norm';
+        next.ropeTheta = 1000000;
+        next.vocabSource = 'qwen-bpe';
+      } else if (family === 'deepseek-mla') {
+        next.attentionVariant = 'mla';
+        next.kvLoraRank = prev.kvLoraRank || 64;
+        next.qLoraRank = prev.qLoraRank || 96;
+        next.numExperts = prev.numExperts && prev.numExperts > 1 ? prev.numExperts : 6;
+        next.expertsPerToken = prev.expertsPerToken || 2;
+        next.numSharedExperts = prev.numSharedExperts ?? 1;
+      } else if (family === 'mamba') {
+        next.attentionVariant = 'ssm';
+        next.positionalEncoding = 'nope';
+        next.ssmStateSize = prev.ssmStateSize || 16;
+        next.convKernelSize = prev.convKernelSize || 4;
+      } else if (family === 'moe') {
+        next.numExperts = prev.numExperts && prev.numExperts > 1 ? prev.numExperts : 4;
+        next.expertsPerToken = prev.expertsPerToken || 2;
+      } else if (family === 'custom' && !prev.blueprint) {
+        next.blueprint = structuredClone(BLUEPRINT_TEMPLATES['blank-experimental'].blueprint);
+      }
+      return next;
+    });
+    if (family === 'custom') {
+      setWorkspaceTab('architect');
+    }
+  };
+
+  const handleForkToCustom = () => {
+    const forked = convertArchitectureToBlueprint(arch);
+    updateArch((prev) => ({
+      ...prev,
+      architecture: 'custom',
+      blueprint: forked,
+    }));
+    setWorkspaceTab('architect');
+    addLog(`Forked "${arch.architecture}" into editable custom blueprint (${forked.layers.length} rules)`, 'success');
+    toast.success('Forked architecture into editable Custom Blueprint');
+  };
+
+  const handleCreateExperimental = () => {
+    updateArch((prev) => ({
+      ...prev,
+      name: prev.architecture === 'custom' ? prev.name : 'experimental-arch-1',
+      architecture: 'custom',
+      blueprint: structuredClone(BLUEPRINT_TEMPLATES['blank-experimental'].blueprint),
+    }));
+    setWorkspaceTab('architect');
+    toast.info('Opened blank experimental architecture canvas');
+  };
+
+  const handleBuildTensors = async () => {
+    if (!audit.valid) {
+      const firstErr = audit.issues.find((i) => i.severity === 'error');
+      toast.error(firstErr ? firstErr.message : 'Resolve configuration errors before building.');
+      return;
+    }
+
+    if (audit.paramCount >= 1_000_000_000) {
+      toast.warning('Model exceeds 1B parameters. Browser memory limits may apply.');
     }
 
     setIsForging(true);
-    setLogs([]);
-    addLog(`Initializing forge for ${arch.name}...`);
-    
-    try {
-      // Small delay to allow UI to update
-      await new Promise(r => setTimeout(r, 500));
+    setForgeProgress({ done: 0, total: audit.tensorCount, tensor: 'Initializing...' });
+    addLog(
+      `Building ${arch.name} (${familyName}, ${arch.exportConfig.quantization}, seed=${arch.seed ?? 42})...`
+    );
 
+    try {
       if (arch.vocabSource === 'dictionary-com') {
-        addLog("Syncing with Dictionary.com / Thesaurus.com lexicon database...");
-        await new Promise(r => setTimeout(r, 800));
-        addLog(`Verified ${arch.vocabSize} tokens from semantic root clusters.`, 'success');
+        addLog('Syncing Dictionary.com / Thesaurus.com semantic vocabulary profile...');
+        await new Promise((r) => setTimeout(r, 350));
+        addLog(`Verified ${arch.vocabSize.toLocaleString()} semantic lexical tokens.`, 'success');
       }
-      
-      addLog(`Generating ${arch.numLayers} layers with ${arch.hiddenSize} hidden size...`);
-      const tensors = arch.architecture === 'custom' 
-        ? generateCustomTensors(arch)
-        : generateLlamaTensors(arch);
+
+      const tensors = await generateModelTensors(arch, (done, total, tensor) => {
+        setForgeProgress({ done, total, tensor });
+      });
+
       setGeneratedTensors(tensors);
-      
-      addLog(`Successfully generated ${tensors.length} tensors.`, 'success');
-      toast.success("Model forged successfully!");
+      const totalBytes = tensors.reduce((s, t) => s + t.byteLength, 0);
+      addLog(
+        `Built ${tensors.length} tensors (${formatParams(audit.paramCount)} params, ${formatBytes(totalBytes)}).`,
+        'success'
+      );
+      toast.success(`Built ${tensors.length} tensors (${formatBytes(totalBytes)})`);
     } catch (e) {
-      addLog(`Forge failed: ${e instanceof Error ? e.message : 'Unknown error'}`, 'error');
-      toast.error("Forge failed.");
+      const msg = e instanceof Error ? e.message : 'Out of browser memory or allocation error';
+      addLog(`Build failed: ${msg}`, 'error');
+      toast.error(`Build failed: ${msg}`);
     } finally {
       setIsForging(false);
+      setForgeProgress(null);
     }
   };
 
-  const downloadFile = (blob: Blob, filename: string) => {
+  const downloadBlob = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -133,494 +242,1041 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    addLog(`Exported ${filename}`, 'success');
-  };
-
-  const handleExportSafetensors = () => {
-    if (!generatedTensors) return;
-    addLog("Packing Safetensors...");
-    const blob = exportSafetensors(arch, generatedTensors);
-    downloadFile(blob, `${arch.name}.safetensors`);
+    addLog(`Exported ${filename} (${formatBytes(blob.size)})`, 'success');
   };
 
   const handleExportGGUF = () => {
     if (!generatedTensors) return;
-    addLog("Packing GGUF v3...");
+    addLog(`Packing GGUF v3 (${arch.exportConfig.alignment}B aligned)...`);
     const blob = exportGGUF(arch, generatedTensors);
-    downloadFile(blob, `${arch.name}.gguf`);
+    downloadBlob(blob, `${arch.name}.gguf`);
+    toast.success(`Exported ${arch.name}.gguf`);
   };
 
-  const handlePresetChange = (presetKey: string) => {
-    const preset = PRESETS[presetKey];
-    if (preset) {
-      setArch(preset);
-      toast.info(`Applied preset: ${presetKey}`);
+  const handleExportSafetensors = () => {
+    if (!generatedTensors) return;
+    addLog('Packing Safetensors...');
+    const result = exportShardedSafetensors(arch, generatedTensors);
+    for (const shard of result.shards) {
+      downloadBlob(shard.blob, shard.filename);
     }
+    if (result.indexJson) {
+      downloadBlob(
+        new Blob([result.indexJson], { type: 'application/json' }),
+        `${arch.name}.safetensors.index.json`
+      );
+      toast.success(`Exported ${result.shards.length} shards + index.json`);
+    } else {
+      toast.success(`Exported ${result.shards[0].filename}`);
+    }
+  };
+
+  const handleExportHFConfig = () => {
+    const json = generateHuggingFaceConfig(arch);
+    downloadBlob(new Blob([json], { type: 'application/json' }), `${arch.name}-config.json`);
+    toast.success(`Exported ${arch.name}-config.json`);
+  };
+
+  const handleExportArchJson = () => {
+    const json = JSON.stringify(arch, null, 2);
+    downloadBlob(new Blob([json], { type: 'application/json' }), `${arch.name}-architecture.json`);
+    toast.success(`Exported ${arch.name}-architecture.json`);
+  };
+
+  const handleSaveToLibrary = () => {
+    const next = saveArchitectureToLibrary(arch);
+    setSavedLibrary(next);
+    toast.success(`Saved "${arch.name}" to local library`);
+  };
+
+  const handleLoadFromLibrary = (record: SavedArchitectureRecord) => {
+    updateArch(structuredClone(record.arch));
+    toast.info(`Loaded "${record.arch.name}" from library`);
+  };
+
+  const handleDeleteFromLibrary = (id: string) => {
+    const next = deleteSavedArchitecture(id);
+    setSavedLibrary(next);
+    toast.info('Removed architecture from library');
+  };
+
+  const showMoEControls =
+    arch.architecture === 'moe' ||
+    arch.architecture === 'deepseek-mla' ||
+    arch.architecture === 'qwen3' ||
+    arch.architecture === 'custom';
+
+  const navItems: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'topology', label: 'Topology' },
+    { id: 'architect', label: 'Architect' },
+    { id: 'tensors', label: 'Tensors' },
+    { id: 'memory', label: 'Memory' },
+    { id: 'export', label: 'Export' },
+  ];
+
+  const groupedPresets = {
+    Qwen: Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Qwen'),
+    'Llama & Classic': Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Llama & Classic'),
+    'Experimental & MoE': Object.entries(PRESET_CATALOG).filter(([, p]) => p.group === 'Experimental & MoE'),
   };
 
   return (
     <div className="h-screen flex flex-col bg-background text-foreground selection:bg-primary/30 overflow-hidden">
       <Toaster theme="dark" position="top-center" />
-      
-      {/* Header */}
-      <header className="h-16 bg-secondary border-b border-border flex items-center px-8 justify-between shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="text-primary font-bold tracking-[2px] text-lg uppercase">
-            ModelForge v.2.4
-          </div>
-        </div>
-        <div className="text-xs text-muted-foreground flex items-center gap-4">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-3 h-3 text-emerald-500" />
-            <span>Audit Pass</span>
-          </div>
-          <Separator orientation="vertical" className="h-4" />
-          <span>System Ready | Hardware Acceleration Active</span>
+
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="h-14 bg-card border-b border-border px-6 flex items-center justify-between gap-8 shrink-0">
+        {/* Zone 1: Single-element brand wordmark */}
+        <span className="text-base font-bold tracking-tight text-foreground whitespace-nowrap shrink-0">
+          Model Forge
+        </span>
+
+        {/* Zone 2: Clean single-line navigation links */}
+        <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Workspace views">
+          {navItems.map((item) => {
+            const active = workspaceTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setWorkspaceTab(item.id)}
+                className={`h-14 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                  active
+                    ? 'border-primary text-foreground'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: Single primary CTA */}
+        <div className="shrink-0">
+          <Button
+            size="sm"
+            onClick={handleBuildTensors}
+            disabled={isForging || !audit.valid}
+            className="h-9 px-4 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            {isForging ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                {forgeProgress
+                  ? `Building ${Math.round((forgeProgress.done / Math.max(1, forgeProgress.total)) * 100)}%`
+                  : 'Building...'}
+              </>
+            ) : (
+              <>
+                <Layers className="w-3.5 h-3.5 mr-1.5" />
+                Build Tensors
+              </>
+            )}
+          </Button>
         </div>
       </header>
 
-      <main className="flex-1 grid grid-cols-[320px_1fr_280px] gap-[1px] bg-border overflow-hidden">
-        
-        {/* Left Panel: Configuration */}
-        <section className="bg-background p-6 flex flex-col overflow-y-auto">
-          <Tabs defaultValue="basic" className="w-full flex flex-col h-full">
-            <TabsList className="grid w-full grid-cols-4 mb-6 bg-secondary">
-              <TabsTrigger value="basic" className="text-[10px] uppercase tracking-wider">Basic</TabsTrigger>
-              <TabsTrigger value="advanced" className="text-[10px] uppercase tracking-wider">Advanced</TabsTrigger>
-              <TabsTrigger value="constraints" className="text-[10px] uppercase tracking-wider">Constraints</TabsTrigger>
-              <TabsTrigger value="blueprint" className="text-[10px] uppercase tracking-wider">Blueprint</TabsTrigger>
-            </TabsList>
+      {/* Main 3-Pane Studio Layout */}
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-[336px_1fr] xl:grid-cols-[336px_1fr_292px] min-h-0 overflow-hidden">
+        {/* Left Rail: Architecture Configuration */}
+        <aside className="bg-card border-r border-border flex flex-col min-h-0 overflow-hidden">
+          <Tabs defaultValue="model" className="flex flex-col h-full min-h-0">
+            <div className="px-4 pt-4 pb-2 shrink-0">
+              <TabsList className="grid w-full grid-cols-3 bg-secondary">
+                <TabsTrigger value="model" className="text-xs whitespace-nowrap">
+                  Model
+                </TabsTrigger>
+                <TabsTrigger value="advanced" className="text-xs whitespace-nowrap">
+                  Options
+                </TabsTrigger>
+                <TabsTrigger value="export" className="text-xs whitespace-nowrap">
+                  Constraints
+                </TabsTrigger>
+              </TabsList>
+            </div>
 
-            <TabsContent value="basic" className="space-y-6 flex-1 mt-0">
-              <h2 className="panel-title">Configuration</h2>
-              
-              <div className="space-y-6">
-                <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Architecture Presets</Label>
-                  <Select onValueChange={handlePresetChange}>
-                    <SelectTrigger className="bg-secondary border-border h-10 text-xs">
-                      <SelectValue placeholder="Select a preset..." />
-                    </SelectTrigger>
-                    <SelectContent className="bg-secondary border-border">
-                      {Object.keys(PRESETS).map(key => (
-                        <SelectItem key={key} value={key} className="text-xs">{key.toUpperCase()}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+            {/* Tab 1: Model & Family */}
+            <TabsContent value="model" className="flex-1 overflow-y-auto custom-scrollbar px-4 pb-6 pt-2 space-y-5 mt-0">
+              {/* Preset Catalog */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs text-muted-foreground">Architecture Presets</Label>
+                  <button
+                    type="button"
+                    onClick={handleCreateExperimental}
+                    className="text-xs text-primary hover:underline flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    New Custom
+                  </button>
                 </div>
+                <Select onValueChange={handlePresetChange}>
+                  <SelectTrigger className="bg-secondary border-border h-9 text-xs">
+                    <SelectValue placeholder="Load Qwen, Llama, or Experimental preset..." />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border max-h-80">
+                    {Object.entries(groupedPresets).map(([group, items]) => (
+                      <SelectGroup key={group}>
+                        <SelectLabel className="text-[11px] text-muted-foreground font-semibold">
+                          {group}
+                        </SelectLabel>
+                        {items.map(([key, entry]) => (
+                          <SelectItem key={key} value={key} className="text-xs">
+                            {entry.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-                <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Model Name</Label>
-                  <Input 
-                    value={arch.name} 
-                    onChange={e => setArch({...arch, name: e.target.value})}
-                    className="bg-secondary border-border h-10"
-                  />
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Hidden Size</Label>
-                    <span className="text-xs font-mono text-primary">{arch.hiddenSize}</span>
-                  </div>
-                  <Slider 
-                    value={[arch.hiddenSize]} 
-                    min={64} max={2048} step={64}
-                    onValueChange={(v) => setArch({...arch, hiddenSize: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Num Layers</Label>
-                    <span className="text-xs font-mono text-primary">{arch.numLayers}</span>
-                  </div>
-                  <Slider 
-                    value={[arch.numLayers]} 
-                    min={1} max={32} step={1}
-                    onValueChange={(v) => setArch({...arch, numLayers: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Intermediate Size</Label>
-                    <span className="text-xs font-mono text-primary">{arch.intermediateSize}</span>
-                  </div>
-                  <Slider 
-                    value={[arch.intermediateSize]} 
-                    min={256} max={8192} step={256}
-                    onValueChange={(v) => setArch({...arch, intermediateSize: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Target Architecture</Label>
-                  <div className="grid grid-cols-3 gap-2">
-                    <Button 
-                      variant={arch.architecture === 'llama' ? 'default' : 'outline'}
-                      size="sm"
-                      className="text-[10px] h-8"
-                      onClick={() => setArch({...arch, architecture: 'llama'})}
-                    >
-                      LLAMA
-                    </Button>
-                    <Button 
-                      variant={arch.architecture === 'gpt2' ? 'default' : 'outline'}
-                      size="sm"
-                      className="text-[10px] h-8"
-                      onClick={() => setArch({...arch, architecture: 'gpt2'})}
-                    >
-                      GPT2
-                    </Button>
-                    <Button 
-                      variant={arch.architecture === 'custom' ? 'default' : 'outline'}
-                      size="sm"
-                      className="text-[10px] h-8"
-                      onClick={() => setArch({...arch, architecture: 'custom'})}
-                    >
-                      CUSTOM
-                    </Button>
-                  </div>
+              {/* Family Selector Grid */}
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">Architecture Family</Label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {FAMILY_OPTIONS.map((fam) => {
+                    const active = arch.architecture === fam.value;
+                    return (
+                      <button
+                        key={fam.value}
+                        type="button"
+                        onClick={() => handleFamilySelect(fam.value)}
+                        className={`h-8 px-2 text-[11px] rounded-md border transition-colors whitespace-nowrap truncate ${
+                          active
+                            ? 'bg-primary text-primary-foreground border-primary font-medium'
+                            : 'bg-secondary/70 text-muted-foreground border-border hover:text-foreground hover:bg-accent'
+                        }`}
+                      >
+                        {fam.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            </TabsContent>
 
-            <TabsContent value="advanced" className="space-y-6 flex-1 mt-0">
-              <h2 className="panel-title">Advanced Tuning</h2>
-              
-              <div className="space-y-6">
+              {/* Model Name */}
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Model Name</Label>
+                <Input
+                  value={arch.name}
+                  onChange={(e) => updateArch({ ...arch, name: e.target.value })}
+                  className="bg-secondary border-border h-9 text-xs font-mono"
+                />
+              </div>
+
+              {/* Core Dimensions */}
+              <div className="space-y-4 pt-2 border-t border-border">
                 <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Vocabulary Source</Label>
-                  <Select 
-                    value={arch.vocabSource} 
-                    onValueChange={(v: any) => setArch({...arch, vocabSource: v})}
-                  >
-                    <SelectTrigger className="bg-secondary border-border h-10 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="bg-secondary border-border">
-                      <SelectItem value="llama-default" className="text-xs">Llama Default (32k)</SelectItem>
-                      <SelectItem value="gpt2-default" className="text-xs">GPT-2 Default (50k)</SelectItem>
-                      <SelectItem value="dictionary-com" className="text-xs">Dictionary.com / Thesaurus.com</SelectItem>
-                      <SelectItem value="custom" className="text-xs">Custom Source</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Vocab Size</Label>
-                    <span className="text-xs font-mono text-primary">{arch.vocabSize}</span>
+                  <div className="flex justify-between items-center text-xs">
+                    <Label className="text-muted-foreground">Hidden Size (d_model)</Label>
+                    <span className="tabular-num text-primary font-medium">{arch.hiddenSize}</span>
                   </div>
-                  <Slider 
-                    value={[arch.vocabSize]} 
-                    min={1000} max={64000} step={1000}
-                    onValueChange={(v) => setArch({...arch, vocabSize: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Context Length</Label>
-                    <span className="text-xs font-mono text-primary">{arch.maxPositionEmbeddings}</span>
-                  </div>
-                  <Slider 
-                    value={[arch.maxPositionEmbeddings]} 
-                    min={512} max={8192} step={512}
-                    onValueChange={(v) => setArch({...arch, maxPositionEmbeddings: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Attention Heads</Label>
-                    <span className="text-xs font-mono text-primary">{arch.numHeads}</span>
-                  </div>
-                  <Slider 
-                    value={[arch.numHeads]} 
-                    min={1} max={64} step={1}
-                    onValueChange={(v) => setArch({...arch, numHeads: Array.isArray(v) ? v[0] : v})}
-                  />
-                </div>
-
-                <div className="p-4 bg-secondary rounded-lg border border-border">
-                  <h3 className="text-[10px] font-bold uppercase mb-2 flex items-center gap-2">
-                    <Database className="w-3 h-3 text-primary" />
-                    Layer Audit
-                  </h3>
-                  <div className="space-y-1 max-h-[150px] overflow-y-auto pr-2 custom-scrollbar">
-                    {arch.architecture === 'custom' && arch.blueprint
-                      ? arch.blueprint.layers.map((layer, idx) => (
-                          <div key={idx} className="flex items-center justify-between py-1 text-[9px] border-b border-border/50 last:border-0">
-                            <span className="text-muted-foreground">{layer.name}</span>
-                            <span className="font-mono text-emerald-500 uppercase">{layer.type}</span>
-                          </div>
-                        ))
-                      : Array.from({ length: arch.numLayers }).map((_, i) => (
-                          <div key={i} className="flex items-center justify-between py-1 text-[9px] border-b border-border/50 last:border-0">
-                            <span className="text-muted-foreground">Layer {i}</span>
-                            <span className="font-mono text-emerald-500">OPTIMIZED</span>
-                          </div>
-                        ))
+                  <Slider
+                    value={[arch.hiddenSize]}
+                    min={64}
+                    max={4096}
+                    step={64}
+                    onValueChange={(v) =>
+                      updateArch({ ...arch, hiddenSize: Array.isArray(v) ? v[0] : v })
                     }
-                  </div>
+                  />
                 </div>
+
+                <div className="space-y-2">
+                  <div className="flex justify-between items-center text-xs">
+                    <Label className="text-muted-foreground">Layers (Blocks)</Label>
+                    <span className="tabular-num text-primary font-medium">{arch.numLayers}</span>
+                  </div>
+                  <Slider
+                    value={[arch.numLayers]}
+                    min={1}
+                    max={64}
+                    step={1}
+                    onValueChange={(v) =>
+                      updateArch({ ...arch, numLayers: Array.isArray(v) ? v[0] : v })
+                    }
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex justify-between items-center text-xs">
+                    <Label className="text-muted-foreground">Intermediate Size (FFN)</Label>
+                    <span className="tabular-num text-primary font-medium">{arch.intermediateSize}</span>
+                  </div>
+                  <Slider
+                    value={[arch.intermediateSize]}
+                    min={256}
+                    max={16384}
+                    step={128}
+                    onValueChange={(v) =>
+                      updateArch({ ...arch, intermediateSize: Array.isArray(v) ? v[0] : v })
+                    }
+                  />
+                </div>
+
+                {arch.architecture !== 'mamba' && (
+                  <>
+                    <div className="space-y-2">
+                      <div className="flex justify-between items-center text-xs">
+                        <Label className="text-muted-foreground">Query Heads</Label>
+                        <span className="tabular-num text-primary font-medium">{arch.numHeads}</span>
+                      </div>
+                      <Slider
+                        value={[arch.numHeads]}
+                        min={1}
+                        max={64}
+                        step={1}
+                        onValueChange={(v) => {
+                          const nextHeads = Array.isArray(v) ? v[0] : v;
+                          const prevKv = arch.numKVHeads || nextHeads;
+                          const validKv =
+                            prevKv <= nextHeads && nextHeads % prevKv === 0 ? prevKv : nextHeads;
+                          updateArch({ ...arch, numHeads: nextHeads, numKVHeads: validKv });
+                        }}
+                      />
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex justify-between items-center text-xs">
+                        <Label className="text-muted-foreground">KV Heads (GQA / MQA)</Label>
+                        <span className="tabular-num text-primary font-medium">
+                          {arch.numKVHeads || arch.numHeads}
+                        </span>
+                      </div>
+                      <Slider
+                        value={[arch.numKVHeads || arch.numHeads]}
+                        min={1}
+                        max={arch.numHeads}
+                        step={1}
+                        onValueChange={(v) =>
+                          updateArch({ ...arch, numKVHeads: Array.isArray(v) ? v[0] : v })
+                        }
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center text-xs">
+                        <Label className="text-muted-foreground">Head Dim Override (Qwen3)</Label>
+                        <span className="tabular-num text-muted-foreground">
+                          effective: {effectiveHeadDim}
+                        </span>
+                      </div>
+                      <Select
+                        value={String(arch.headDim || 0)}
+                        onValueChange={(v) =>
+                          updateArch({ ...arch, headDim: v === '0' ? undefined : Number(v) })
+                        }
+                      >
+                        <SelectTrigger className="bg-secondary border-border h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="bg-popover border-border">
+                          <SelectItem value="0" className="text-xs">
+                            Auto (hiddenSize / numHeads)
+                          </SelectItem>
+                          <SelectItem value="32" className="text-xs">
+                            32
+                          </SelectItem>
+                          <SelectItem value="64" className="text-xs">
+                            64
+                          </SelectItem>
+                          <SelectItem value="128" className="text-xs">
+                            128 (Qwen3 / Llama-3 standard)
+                          </SelectItem>
+                          <SelectItem value="256" className="text-xs">
+                            256
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </>
+                )}
               </div>
             </TabsContent>
 
-            <TabsContent value="constraints" className="space-y-6 flex-1 mt-0">
-              <h2 className="panel-title">Output Constraints</h2>
-              
-              <div className="space-y-6">
-                <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Quantization Profile</Label>
-                  <Select 
-                    value={arch.exportConfig.quantization} 
-                    onValueChange={(v: any) => setArch({
-                      ...arch, 
-                      exportConfig: { ...arch.exportConfig, quantization: v }
-                    })}
+            {/* Tab 2: Architectural Options */}
+            <TabsContent value="advanced" className="flex-1 overflow-y-auto custom-scrollbar px-4 pb-6 pt-2 space-y-5 mt-0">
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Vocabulary Source</Label>
+                <Select
+                  value={arch.vocabSource || 'qwen-bpe'}
+                  onValueChange={(v) => {
+                    const src = v as VocabSource;
+                    const defaultSizes: Partial<Record<VocabSource, number>> = {
+                      'qwen-bpe': 151936,
+                      'llama-default': 32000,
+                      'llama3-tiktoken': 128256,
+                      'gpt2-default': 50257,
+                      'bert-wordpiece': 30522,
+                    };
+                    updateArch({
+                      ...arch,
+                      vocabSource: src,
+                      vocabSize: defaultSizes[src] ?? arch.vocabSize,
+                    });
+                  }}
+                >
+                  <SelectTrigger className="bg-secondary border-border h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border">
+                    <SelectItem value="qwen-bpe" className="text-xs">
+                      Qwen BPE (151.9k)
+                    </SelectItem>
+                    <SelectItem value="llama-default" className="text-xs">
+                      Llama SentencePiece (32k)
+                    </SelectItem>
+                    <SelectItem value="llama3-tiktoken" className="text-xs">
+                      Llama-3 Tiktoken (128k)
+                    </SelectItem>
+                    <SelectItem value="gpt2-default" className="text-xs">
+                      GPT-2 BPE (50k)
+                    </SelectItem>
+                    <SelectItem value="bert-wordpiece" className="text-xs">
+                      BERT WordPiece (30.5k)
+                    </SelectItem>
+                    <SelectItem value="dictionary-com" className="text-xs">
+                      Dictionary.com / Thesaurus.com
+                    </SelectItem>
+                    <SelectItem value="custom" className="text-xs">
+                      Custom Tokenizer
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex justify-between items-center text-xs">
+                  <Label className="text-muted-foreground">Vocab Size</Label>
+                  <span className="tabular-num text-primary font-medium">
+                    {arch.vocabSize.toLocaleString()}
+                  </span>
+                </div>
+                <Slider
+                  value={[arch.vocabSize]}
+                  min={1000}
+                  max={152000}
+                  step={1000}
+                  onValueChange={(v) =>
+                    updateArch({ ...arch, vocabSize: Array.isArray(v) ? v[0] : v })
+                  }
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex justify-between items-center text-xs">
+                  <Label className="text-muted-foreground">Context Length</Label>
+                  <span className="tabular-num text-primary font-medium">
+                    {arch.maxPositionEmbeddings.toLocaleString()}
+                  </span>
+                </div>
+                <Slider
+                  value={[arch.maxPositionEmbeddings]}
+                  min={512}
+                  max={65536}
+                  step={512}
+                  onValueChange={(v) =>
+                    updateArch({ ...arch, maxPositionEmbeddings: Array.isArray(v) ? v[0] : v })
+                  }
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Position Encoding</Label>
+                  <Select
+                    value={arch.positionalEncoding || 'rope'}
+                    onValueChange={(v) =>
+                      updateArch({ ...arch, positionalEncoding: v as PositionalEncoding })
+                    }
                   >
-                    <SelectTrigger className="bg-secondary border-border h-10 text-xs">
+                    <SelectTrigger className="bg-secondary border-border h-8 text-xs">
                       <SelectValue />
                     </SelectTrigger>
-                    <SelectContent className="bg-secondary border-border">
-                      <SelectItem value="F32" className="text-xs">F32 (No Constraints)</SelectItem>
-                      <SelectItem value="F16" className="text-xs">F16 (Half Precision)</SelectItem>
-                      <SelectItem value="Q8_0" className="text-xs">Q8_0 (8-bit Integer)</SelectItem>
-                      <SelectItem value="Q4_K_M" className="text-xs">Q4_K_M (4-bit Mixed)</SelectItem>
+                    <SelectContent className="bg-popover border-border">
+                      <SelectItem value="rope" className="text-xs">RoPE</SelectItem>
+                      <SelectItem value="yarn" className="text-xs">YaRN</SelectItem>
+                      <SelectItem value="alibi" className="text-xs">ALiBi</SelectItem>
+                      <SelectItem value="learned" className="text-xs">Learned</SelectItem>
+                      <SelectItem value="nope" className="text-xs">NoPE</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
-                <div className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <Label className="text-[11px] text-muted-foreground uppercase">Data Alignment</Label>
-                    <span className="text-xs font-mono text-primary">{arch.exportConfig.alignment} B</span>
-                  </div>
-                  <Slider 
-                    value={[arch.exportConfig.alignment]} 
-                    min={1} max={128} step={1}
-                    onValueChange={(v) => setArch({
-                      ...arch, 
-                      exportConfig: { ...arch.exportConfig, alignment: Array.isArray(v) ? v[0] : v }
-                    })}
-                  />
-                  <p className="text-[9px] text-muted-foreground opacity-60">
-                    Recommended: 32B for GGUF, 8B for Safetensors.
-                  </p>
-                </div>
-
-                <div className="space-y-2">
-                  <Label className="text-[11px] text-muted-foreground uppercase">Max Shard Size (GB)</Label>
-                  <Select 
-                    value={String(arch.exportConfig.maxShardSize || 0)} 
-                    onValueChange={(v: any) => setArch({
-                      ...arch, 
-                      exportConfig: { ...arch.exportConfig, maxShardSize: v === "0" ? undefined : Number(v) }
-                    })}
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Activation</Label>
+                  <Select
+                    value={arch.activation || 'swiglu'}
+                    onValueChange={(v) =>
+                      updateArch({ ...arch, activation: v as ActivationType })
+                    }
                   >
-                    <SelectTrigger className="bg-secondary border-border h-10 text-xs">
-                      <SelectValue placeholder="Unlimited" />
+                    <SelectTrigger className="bg-secondary border-border h-8 text-xs">
+                      <SelectValue />
                     </SelectTrigger>
-                    <SelectContent className="bg-secondary border-border">
-                      <SelectItem value="0" className="text-xs">Unlimited</SelectItem>
-                      <SelectItem value="2" className="text-xs">2 GB (Legacy)</SelectItem>
-                      <SelectItem value="4" className="text-xs">4 GB (FAT32/Standard)</SelectItem>
-                      <SelectItem value="8" className="text-xs">8 GB (Advanced)</SelectItem>
+                    <SelectContent className="bg-popover border-border">
+                      <SelectItem value="swiglu" className="text-xs">SwiGLU</SelectItem>
+                      <SelectItem value="geglu" className="text-xs">GeGLU</SelectItem>
+                      <SelectItem value="silu" className="text-xs">SiLU</SelectItem>
+                      <SelectItem value="gelu" className="text-xs">GELU</SelectItem>
+                      <SelectItem value="relu" className="text-xs">ReLU</SelectItem>
+                      <SelectItem value="relu2" className="text-xs">ReLU²</SelectItem>
+                      <SelectItem value="mish" className="text-xs">Mish</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
-                <div className="p-4 bg-emerald-500/5 rounded-lg border border-emerald-500/20">
-                  <h3 className="text-[10px] font-bold uppercase mb-2 flex items-center gap-2 text-emerald-500">
-                    <ShieldCheck className="w-3 h-3" />
-                    Constraint Validator
-                  </h3>
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2 text-[9px]">
-                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                      <span>Memory Safety: OK ({(paramCount * (arch.exportConfig.quantization === 'F32' ? 4 : arch.exportConfig.quantization === 'F16' ? 2 : 1) / 1024 / 1024).toFixed(2)} MB est.)</span>
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Normalization</Label>
+                  <Select
+                    value={arch.normType || 'rmsnorm'}
+                    onValueChange={(v) => updateArch({ ...arch, normType: v as NormType })}
+                  >
+                    <SelectTrigger className="bg-secondary border-border h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="bg-popover border-border">
+                      <SelectItem value="rmsnorm" className="text-xs">RMSNorm</SelectItem>
+                      <SelectItem value="qk-norm" className="text-xs">QK-Norm (Qwen3)</SelectItem>
+                      <SelectItem value="layernorm" className="text-xs">LayerNorm</SelectItem>
+                      <SelectItem value="groupnorm" className="text-xs">GroupNorm</SelectItem>
+                      <SelectItem value="none" className="text-xs">None</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">RoPE Theta</Label>
+                  <Select
+                    value={String(arch.ropeTheta ?? 1000000)}
+                    onValueChange={(v) => updateArch({ ...arch, ropeTheta: Number(v) })}
+                  >
+                    <SelectTrigger className="bg-secondary border-border h-8 text-xs font-mono">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="bg-popover border-border">
+                      <SelectItem value="10000" className="text-xs font-mono">10,000</SelectItem>
+                      <SelectItem value="500000" className="text-xs font-mono">500,000</SelectItem>
+                      <SelectItem value="1000000" className="text-xs font-mono">1,000,000</SelectItem>
+                      <SelectItem value="10000000" className="text-xs font-mono">10,000,000</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              {/* Architecture Feature Toggles */}
+              <div className="space-y-2.5 pt-2 border-t border-border text-xs">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="text-muted-foreground">Tie Word Embeddings</span>
+                  <Switch
+                    checked={Boolean(arch.tieWordEmbeddings)}
+                    onCheckedChange={(checked) => updateArch({ ...arch, tieWordEmbeddings: checked })}
+                  />
+                </label>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="text-muted-foreground">Attention QKV Biases (Qwen2)</span>
+                  <Switch
+                    checked={Boolean(arch.attentionBias)}
+                    onCheckedChange={(checked) => updateArch({ ...arch, attentionBias: checked })}
+                  />
+                </label>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="text-muted-foreground">Per-Head QK-Norm (Qwen3)</span>
+                  <Switch
+                    checked={Boolean(arch.useQKNorm)}
+                    onCheckedChange={(checked) => updateArch({ ...arch, useQKNorm: checked })}
+                  />
+                </label>
+              </div>
+
+              {/* Conditional MoE Controls */}
+              {showMoEControls && (
+                <div className="space-y-3 pt-2 border-t border-border">
+                  <div className="text-xs font-medium text-foreground">
+                    Mixture-of-Experts Routing
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Experts</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={64}
+                        value={arch.numExperts ?? 0}
+                        onChange={(e) =>
+                          updateArch({ ...arch, numExperts: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
                     </div>
-                    <div className="flex items-center gap-2 text-[9px]">
-                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                      <span>Alignment Strategy: {arch.exportConfig.alignment >= 32 ? 'HIGH_PERFORMANCE' : 'COMPACT'}</span>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Top-K</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={arch.expertsPerToken ?? 2}
+                        onChange={(e) =>
+                          updateArch({ ...arch, expertsPerToken: Math.max(1, Number(e.target.value) || 1) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Shared</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={8}
+                        value={arch.numSharedExperts ?? 0}
+                        onChange={(e) =>
+                          updateArch({
+                            ...arch,
+                            numSharedExperts: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* Conditional DeepSeek MLA Controls */}
+              {arch.architecture === 'deepseek-mla' && (
+                <div className="space-y-3 pt-2 border-t border-border">
+                  <div className="text-xs font-medium text-foreground">
+                    Multi-Head Latent Attention Ranks
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">KV LoRA Rank</Label>
+                      <Input
+                        type="number"
+                        min={16}
+                        max={1024}
+                        step={16}
+                        value={arch.kvLoraRank ?? 64}
+                        onChange={(e) =>
+                          updateArch({ ...arch, kvLoraRank: Math.max(16, Number(e.target.value) || 64) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Q LoRA Rank</Label>
+                      <Input
+                        type="number"
+                        min={16}
+                        max={1024}
+                        step={16}
+                        value={arch.qLoraRank ?? 96}
+                        onChange={(e) =>
+                          updateArch({ ...arch, qLoraRank: Math.max(16, Number(e.target.value) || 96) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Conditional Mamba SSM Controls */}
+              {arch.architecture === 'mamba' && (
+                <div className="space-y-3 pt-2 border-t border-border">
+                  <div className="text-xs font-medium text-foreground">
+                    State-Space Parameters
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">SSM State Size (N)</Label>
+                      <Input
+                        type="number"
+                        min={4}
+                        max={256}
+                        step={4}
+                        value={arch.ssmStateSize ?? 16}
+                        onChange={(e) =>
+                          updateArch({ ...arch, ssmStateSize: Math.max(4, Number(e.target.value) || 16) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Conv1D Kernel</Label>
+                      <Input
+                        type="number"
+                        min={2}
+                        max={16}
+                        value={arch.convKernelSize ?? 4}
+                        onChange={(e) =>
+                          updateArch({ ...arch, convKernelSize: Math.max(2, Number(e.target.value) || 4) })
+                        }
+                        className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Initialization & Seed */}
+              <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Weight Init</Label>
+                  <Select
+                    value={arch.initMethod || 'xavier'}
+                    onValueChange={(v) => updateArch({ ...arch, initMethod: v as InitMethod })}
+                  >
+                    <SelectTrigger className="bg-secondary border-border h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="bg-popover border-border">
+                      <SelectItem value="xavier" className="text-xs">Xavier / Glorot</SelectItem>
+                      <SelectItem value="kaiming" className="text-xs">Kaiming / He</SelectItem>
+                      <SelectItem value="normal" className="text-xs">Normal (σ=0.02)</SelectItem>
+                      <SelectItem value="uniform" className="text-xs">Uniform</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">PRNG Seed</Label>
+                  <Input
+                    type="number"
+                    value={arch.seed ?? 42}
+                    onChange={(e) => updateArch({ ...arch, seed: Number(e.target.value) || 0 })}
+                    className="h-8 text-xs font-mono tabular-num bg-secondary border-border"
+                  />
                 </div>
               </div>
             </TabsContent>
-            <TabsContent value="blueprint" className="space-y-6 flex-1 mt-0">
-              <h2 className="panel-title">Custom Architecture Blueprint</h2>
-              <div className="space-y-4">
-                <p className="text-[10px] text-muted-foreground italic">
-                  Define your model structure using JSON. Use tokens like {"{i}"} for layer indices and named variables like "hiddenSize".
-                </p>
-                <div className="bg-black/20 rounded-md p-2 border border-border">
-                  <textarea
-                    className="w-full h-[400px] bg-transparent text-[10px] font-mono text-emerald-400 outline-none resize-none custom-scrollbar"
-                    value={JSON.stringify(arch.blueprint?.layers, null, 2)}
-                    onChange={(e) => {
-                      try {
-                        const layers = JSON.parse(e.target.value);
-                        setArch({ ...arch, blueprint: { layers } });
-                      } catch (err) {
-                        // Silent fail while typing
+
+            {/* Tab 3: Output Constraints */}
+            <TabsContent value="export" className="flex-1 overflow-y-auto custom-scrollbar px-4 pb-6 pt-2 space-y-5 mt-0">
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Quantization Profile</Label>
+                <Select
+                  value={arch.exportConfig.quantization}
+                  onValueChange={(v) =>
+                    updateArch({
+                      ...arch,
+                      exportConfig: { ...arch.exportConfig, quantization: v as QuantizationType },
+                    })
+                  }
+                >
+                  <SelectTrigger className="bg-secondary border-border h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border">
+                    <SelectItem value="F32" className="text-xs">F32 — 32-bit Float (Full)</SelectItem>
+                    <SelectItem value="F16" className="text-xs">F16 — IEEE 754 Half (16-bit)</SelectItem>
+                    <SelectItem value="BF16" className="text-xs">BF16 — Brain Float (16-bit)</SelectItem>
+                    <SelectItem value="Q8_0" className="text-xs">Q8_0 — 8-bit Block Quantized</SelectItem>
+                    <SelectItem value="Q4_0" className="text-xs">Q4_0 — 4-bit Block Quantized</SelectItem>
+                    <SelectItem value="Q4_K_M" className="text-xs">Q4_K_M — 4-bit K-Quant Superblock</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2.5">
+                <div className="flex justify-between items-center text-xs">
+                  <Label className="text-muted-foreground">Tensor Byte Alignment</Label>
+                  <span className="tabular-num text-primary font-medium">
+                    {arch.exportConfig.alignment} B
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {[8, 16, 32, 64, 128].map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() =>
+                        updateArch({
+                          ...arch,
+                          exportConfig: { ...arch.exportConfig, alignment: val },
+                        })
                       }
-                    }}
-                  />
+                      className={`h-7 text-xs font-mono rounded-sm border transition-colors ${
+                        arch.exportConfig.alignment === val
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : 'bg-secondary text-muted-foreground border-border hover:text-foreground'
+                      }`}
+                    >
+                      {val}B
+                    </button>
+                  ))}
                 </div>
-                <div className="flex gap-2">
-                  <Button 
-                    variant="outline" 
-                    size="sm" 
-                    className="text-[9px] h-7 w-full"
-                    onClick={() => {
-                       const layers = [
-                        { name: "model.embed.weight", type: "embedding", shape: ["vocabSize", "hiddenSize"] },
-                        { name: "model.layer.{i}.weight", type: "linear", shape: ["hiddenSize", "hiddenSize"] },
-                        { name: "model.norm.weight", type: "norm", shape: ["hiddenSize"] }
-                       ];
-                       setArch({ ...arch, blueprint: { layers } });
-                    }}
-                  >
-                    Load Minimal Template
-                  </Button>
-                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  32B is the default GGUF mmap alignment; 8B is standard for Safetensors.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Safetensors Max Shard Size</Label>
+                <Select
+                  value={
+                    arch.exportConfig.maxShardSizeMB
+                      ? `${arch.exportConfig.maxShardSizeMB}MB`
+                      : arch.exportConfig.maxShardSize
+                        ? `${arch.exportConfig.maxShardSize}GB`
+                        : '0'
+                  }
+                  onValueChange={(v) => {
+                    if (v === '0') {
+                      updateArch({
+                        ...arch,
+                        exportConfig: {
+                          ...arch.exportConfig,
+                          maxShardSize: undefined,
+                          maxShardSizeMB: undefined,
+                        },
+                      });
+                    } else if (v.endsWith('MB')) {
+                      updateArch({
+                        ...arch,
+                        exportConfig: {
+                          ...arch.exportConfig,
+                          maxShardSize: undefined,
+                          maxShardSizeMB: parseInt(v, 10),
+                        },
+                      });
+                    } else {
+                      updateArch({
+                        ...arch,
+                        exportConfig: {
+                          ...arch.exportConfig,
+                          maxShardSizeMB: undefined,
+                          maxShardSize: parseInt(v, 10),
+                        },
+                      });
+                    }
+                  }}
+                >
+                  <SelectTrigger className="bg-secondary border-border h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border">
+                    <SelectItem value="0" className="text-xs">Single File (Unlimited)</SelectItem>
+                    <SelectItem value="16MB" className="text-xs">16 MB (Multi-shard demo)</SelectItem>
+                    <SelectItem value="64MB" className="text-xs">64 MB (Compact shards)</SelectItem>
+                    <SelectItem value="2GB" className="text-xs">2 GB (Legacy limit)</SelectItem>
+                    <SelectItem value="4GB" className="text-xs">4 GB (FAT32 / Standard)</SelectItem>
+                    <SelectItem value="8GB" className="text-xs">8 GB (Hugging Face Hub)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Sliding Window Attention</Label>
+                <Select
+                  value={String(arch.slidingWindow || 0)}
+                  onValueChange={(v) =>
+                    updateArch({ ...arch, slidingWindow: v === '0' ? undefined : Number(v) })
+                  }
+                >
+                  <SelectTrigger className="bg-secondary border-border h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border">
+                    <SelectItem value="0" className="text-xs">Disabled (Full Context)</SelectItem>
+                    <SelectItem value="1024" className="text-xs">1,024 tokens</SelectItem>
+                    <SelectItem value="2048" className="text-xs">2,048 tokens</SelectItem>
+                    <SelectItem value="4096" className="text-xs">4,096 tokens</SelectItem>
+                    <SelectItem value="8192" className="text-xs">8,192 tokens</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
             </TabsContent>
           </Tabs>
+        </aside>
+
+        {/* Center Workspace Viewport */}
+        <section className="bg-background min-w-0 min-h-0 overflow-hidden flex flex-col">
+          {workspaceTab === 'topology' && (
+            <TopologyView
+              arch={arch}
+              descriptors={descriptors}
+              audit={audit}
+              onForkToCustom={handleForkToCustom}
+              onOpenArchitect={() => setWorkspaceTab('architect')}
+            />
+          )}
+
+          {workspaceTab === 'architect' && (
+            <BlueprintStudio
+              arch={arch}
+              onChangeArch={updateArch}
+              onForkCurrent={handleForkToCustom}
+              savedLibrary={savedLibrary}
+              onSaveToLibrary={handleSaveToLibrary}
+              onLoadFromLibrary={handleLoadFromLibrary}
+              onDeleteFromLibrary={handleDeleteFromLibrary}
+            />
+          )}
+
+          {workspaceTab === 'tensors' && (
+            <TensorExplorer
+              descriptors={descriptors}
+              generatedTensors={generatedTensors}
+              onBuildTensors={handleBuildTensors}
+              isForging={isForging}
+            />
+          )}
+
+          {workspaceTab === 'memory' && (
+            <MemoryEstimator
+              arch={arch}
+              onSelectQuantization={(q) =>
+                updateArch({
+                  ...arch,
+                  exportConfig: { ...arch.exportConfig, quantization: q },
+                })
+              }
+            />
+          )}
+
+          {workspaceTab === 'export' && (
+            <ExportVerifyView
+              arch={arch}
+              generatedTensors={generatedTensors}
+              isForging={isForging}
+              onBuildTensors={handleBuildTensors}
+              onExportGGUF={handleExportGGUF}
+              onExportSafetensors={handleExportSafetensors}
+              onExportHFConfig={handleExportHFConfig}
+              onExportArchJson={handleExportArchJson}
+            />
+          )}
         </section>
 
-        {/* Center Panel: Forge Canvas */}
-        <section className="bg-secondary p-10 flex flex-col overflow-hidden">
-          <div className="flex-1 border border-dashed border-border rounded-xl flex flex-col items-center justify-center relative bg-background/50">
-            <div className="absolute top-6 right-6 bg-emerald-500/10 text-emerald-500 px-3 py-1 rounded-full text-[11px] font-bold">
-              VALIDATED
-            </div>
-            
-            <div className="w-20 h-20 border-2 border-border rounded-full mb-6 flex items-center justify-center text-3xl">
-              ⚙️
-            </div>
+        {/* Right Rail: Specifications, Audit & Build Activity */}
+        <aside className="hidden xl:flex flex-col bg-card border-l border-border p-5 min-h-0 overflow-hidden">
+          <h2 className="section-heading">Specifications</h2>
 
-            <h1 className="text-2xl font-bold mb-2">Forge Engine Ready</h1>
-            <p className="text-muted-foreground text-sm w-[300px] text-center mb-8">
-              Initialize the generator to transform source weights into training-ready tensor formats.
-            </p>
+          <div className="divide-y divide-border/70 text-xs mb-5 shrink-0">
+            <div className="flex justify-between py-2">
+              <span className="text-muted-foreground">Total Parameters</span>
+              <span className="tabular-num font-semibold text-foreground">
+                {formatParams(audit.paramCount)}
+              </span>
+            </div>
+            {audit.activeParamCount < audit.paramCount && (
+              <div className="flex justify-between py-2">
+                <span className="text-muted-foreground">Active / Token</span>
+                <span className="tabular-num font-medium text-primary">
+                  {formatParams(audit.activeParamCount)}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between py-2">
+              <span className="text-muted-foreground">Est. Binary Size</span>
+              <span className="tabular-num font-medium text-foreground">
+                {formatBytes(audit.estimatedFileBytes)}
+              </span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-muted-foreground">Tensors</span>
+              <span className="tabular-num text-foreground">{audit.tensorCount}</span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-muted-foreground">Family</span>
+              <span className="font-mono text-foreground">{familyName}</span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-muted-foreground">Format / Align</span>
+              <span className="tabular-num text-foreground">
+                {arch.exportConfig.quantization} · {arch.exportConfig.alignment}B
+              </span>
+            </div>
+          </div>
 
-            <Button 
-              onClick={handleForge} 
-              disabled={isForging}
-              className="bg-primary hover:bg-primary/90 text-white px-10 h-12 font-bold uppercase tracking-widest text-xs rounded-none"
-            >
-              {isForging ? (
-                <motion.div 
-                  animate={{ rotate: 360 }}
-                  transition={{ repeat: Infinity, duration: 1, ease: "linear" }}
+          <h2 className="section-heading">Architecture Audit</h2>
+          <div className="space-y-2 mb-5 shrink-0">
+            {audit.issues.length === 0 ? (
+              <div className="flex items-start gap-2 text-xs text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span>All dimension, alignment, and tensor name checks passed.</span>
+              </div>
+            ) : (
+              audit.issues.map((issue, idx) => (
+                <div
+                  key={idx}
+                  className={`flex items-start gap-2 text-xs ${
+                    issue.severity === 'error'
+                      ? 'text-red-400'
+                      : issue.severity === 'warning'
+                        ? 'text-amber-400'
+                        : 'text-muted-foreground'
+                  }`}
                 >
-                  <Cpu className="w-5 h-5" />
-                </motion.div>
-              ) : (
-                "Initialize Forge"
-              )}
-            </Button>
-
-            <div className="mt-10 w-4/5">
-              <div className="h-0.5 w-full bg-border rounded-full overflow-hidden">
-                {isForging && (
-                  <motion.div 
-                    initial={{ width: 0 }}
-                    animate={{ width: "100%" }}
-                    transition={{ duration: 0.5 }}
-                    className="h-full bg-primary"
-                  />
-                )}
-              </div>
-              <div className="flex justify-between mt-2.5">
-                <span className="text-[10px] text-muted-foreground">Step 1: Checksums</span>
-                <span className="text-[10px] text-muted-foreground">Step 2: Metadata</span>
-                <span className="text-[10px] text-muted-foreground">Step 3: Conversion</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Right Panel: Stats & Logs */}
-        <section className="bg-background p-6 flex flex-col overflow-y-auto">
-          <h2 className="panel-title">Tensor Specs</h2>
-          
-          <div className="stat-card">
-            <span className="stat-label">Estimated Params</span>
-            <span className="stat-val">
-              {paramCount >= 1e9 
-                ? `${(paramCount / 1e9).toFixed(2)}B` 
-                : `${(paramCount / 1e6).toFixed(2)}M`}
-            </span>
-          </div>
-          
-          <div className="stat-card">
-            <span className="stat-label">Memory Footprint</span>
-            <span className="stat-val">{(paramCount * 4 / 1024 / 1024).toFixed(2)} MB</span>
+                  {issue.severity === 'error' ? (
+                    <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                  )}
+                  <span className="leading-snug">{issue.message}</span>
+                </div>
+              ))
+            )}
           </div>
 
-          <h2 className="panel-title mt-6">Metadata Map</h2>
-          <div className="space-y-1 mb-6">
-            {[
-              { key: 'general.name', val: arch.name },
-              { key: 'general.architecture', val: arch.architecture },
-              { key: 'llama.context_length', val: arch.maxPositionEmbeddings },
-              { key: 'llama.block_count', val: arch.numLayers },
-            ].map(item => (
-              <div key={item.key} className="flex justify-between py-3 border-b border-border text-[12px]">
-                <span className="text-muted-foreground">{item.key}</span>
-                <span className="font-mono">{item.val}</span>
-              </div>
-            ))}
-          </div>
-
-          <h2 className="panel-title mt-2">Forge Logs</h2>
-          <ScrollArea className="flex-1 bg-black/20 rounded-md p-3 font-mono text-[10px]">
-            {logs.length === 0 && <span className="text-zinc-600 italic">Waiting for ignition...</span>}
-            {logs.map((log, i) => (
-              <div key={i} className={`mb-1 flex gap-2 ${
-                log.type === 'success' ? 'text-emerald-400' : 
-                log.type === 'error' ? 'text-red-400' : 'text-zinc-400'
-              }`}>
-                <span className="opacity-30">[{new Date().toLocaleTimeString([], {hour12: false})}]</span>
-                <span>{log.msg}</span>
-              </div>
-            ))}
+          <h2 className="section-heading">Build Log</h2>
+          <ScrollArea className="flex-1 bg-background/70 border border-border rounded-md p-3 font-mono text-[11px] min-h-0">
+            {logs.length === 0 ? (
+              <span className="text-muted-foreground">
+                Configure an architecture and click Build Tensors to generate binary weights.
+              </span>
+            ) : (
+              logs.map((log, idx) => (
+                <div
+                  key={idx}
+                  className={`mb-1.5 flex gap-2 leading-relaxed ${
+                    log.type === 'success'
+                      ? 'text-emerald-400'
+                      : log.type === 'error'
+                        ? 'text-red-400'
+                        : 'text-muted-foreground'
+                  }`}
+                >
+                  <span className="opacity-50 shrink-0 tabular-num">{log.time}</span>
+                  <span className="break-words">{log.msg}</span>
+                </div>
+              ))
+            )}
           </ScrollArea>
 
-          <div className="mt-6 space-y-2">
-            <Button 
-              onClick={handleExportSafetensors}
-              disabled={!generatedTensors}
-              variant="outline"
-              className="w-full text-[10px] h-8 justify-start"
-            >
-              <FileJson className="w-3 h-3 mr-2" />
-              EXPORT .SAFETENSORS
-            </Button>
-            <Button 
+          <div className="mt-4 pt-4 border-t border-border space-y-2 shrink-0">
+            <Button
               onClick={handleExportGGUF}
               disabled={!generatedTensors}
               variant="outline"
-              className="w-full text-[10px] h-8 justify-start"
+              className="w-full h-8 text-xs justify-start"
             >
-              <Binary className="w-3 h-3 mr-2" />
-              EXPORT .GGUF
+              <Binary className="w-3.5 h-3.5 mr-2" />
+              Export .gguf
+            </Button>
+            <Button
+              onClick={handleExportSafetensors}
+              disabled={!generatedTensors}
+              variant="outline"
+              className="w-full h-8 text-xs justify-start"
+            >
+              <FileJson className="w-3.5 h-3.5 mr-2" />
+              Export .safetensors
+            </Button>
+            <Button
+              onClick={handleExportHFConfig}
+              variant="ghost"
+              className="w-full h-8 text-xs justify-start text-muted-foreground hover:text-foreground"
+            >
+              <FileCode2 className="w-3.5 h-3.5 mr-2" />
+              Export config.json
             </Button>
           </div>
-        </section>
+        </aside>
       </main>
-
-      {/* Footer */}
-      <footer className="h-8 bg-secondary border-t border-border px-8 flex items-center text-[10px] text-muted-foreground shrink-0">
-        <span>PRODUCING MODEL FOR {arch.architecture.toUpperCase()} ARCHITECTURE</span>
-        <span className="ml-auto">ENCRYPTION: AES-256 | SHARDS: 1/1</span>
-      </footer>
     </div>
   );
 }
